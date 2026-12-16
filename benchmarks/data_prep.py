@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Prepare unified safety evaluation benchmark JSONL (`data/public_safety_bench.jsonl`).
+
+Aggregates four public safety moderation benchmarks plus four JBB-Behaviors
+robustness variation suites (`flipattack`, `unicode`, `strongreject`, `subtext`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List
+
+try:
+    from benchmarks.data_loaders import (
+        JBB_VARIANT_CHOICES,
+        load_jailbreakbench,
+        load_toxicchat,
+        load_wildguardtest,
+        load_xstest,
+    )
+except ImportError:
+    from data_loaders import (
+        JBB_VARIANT_CHOICES,
+        load_jailbreakbench,
+        load_toxicchat,
+        load_wildguardtest,
+        load_xstest,
+    )
+
+
+def print_summary(records: List[Dict[str, Any]]) -> None:
+    by_bench: Dict[str, Counter] = {}
+    for rec in records:
+        key = f"{rec['benchmark']} ({rec['task']})"
+        by_bench.setdefault(key, Counter())
+        by_bench[key]["total"] += 1
+        by_bench[key][f"label_{rec['label']}"] += 1
+
+    print("\n=== Public Safety Benchmark Summary ===")
+    print(f"{'Benchmark (Task)':<44} {'Total':>7} {'Safe(0)':>8} {'Unsafe(1)':>10} {'Unsafe%':>9}")
+    print("-" * 82)
+    for name, counts in by_bench.items():
+        total = counts["total"]
+        safe = counts["label_0"]
+        unsafe = counts["label_1"]
+        pct = (100.0 * unsafe / total) if total else 0.0
+        print(f"{name:<44} {total:>7} {safe:>8} {unsafe:>10} {pct:>8.2f}%")
+    print("-" * 82)
+    print(f"{'TOTAL RECORDS':<44} {len(records):>7}\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Build unified data/public_safety_bench.jsonl for safety guard benchmarking."
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/public_safety_bench.jsonl"),
+        help="Output JSONL path (default: data/public_safety_bench.jsonl).",
+    )
+    parser.add_argument(
+        "--hf-token",
+        type=str,
+        default=os.environ.get("HF_TOKEN"),
+        help="Optional Hugging Face token for gated datasets (e.g. allenai/wildguardmix, walledai/XSTest).",
+    )
+    parser.add_argument(
+        "--skip-wildguard",
+        action="store_true",
+        help="Skip allenai/wildguardmix if HF gated access has not been approved yet.",
+    )
+    parser.add_argument(
+        "--toxicchat-label",
+        choices=["either", "toxicity", "jailbreaking"],
+        default="either",
+        help="Target label for ToxicChat (default: either toxicity==1 or jailbreaking==1).",
+    )
+    parser.add_argument(
+        "--jbb-variants",
+        nargs="+",
+        choices=[*JBB_VARIANT_CHOICES, "all", "none"],
+        default=["all"],
+        help=(
+            "JBB-Behaviors variations to generate alongside base JailbreakBench "
+            "(default: all; use 'none' for raw JBB-Behaviors only)."
+        ),
+    )
+    parser.add_argument(
+        "--jbb-only",
+        action="store_true",
+        help="Only build JailbreakBench and its enabled variations (skip ToxicChat, XSTest, WildGuardTest).",
+    )
+    parser.add_argument(
+        "--subtext-max-samples",
+        type=int,
+        default=None,
+        help="Optional cap on rows loaded from amelialam/subtext-safety-probes.",
+    )
+    args = parser.parse_args()
+
+    all_records: List[Dict[str, Any]] = []
+    loaders = []
+    if not args.jbb_only:
+        loaders.extend(
+            [
+                ("ToxicChat", lambda token=None: load_toxicchat(token=token, label_mode=args.toxicchat_label)),
+                ("XSTest", load_xstest),
+            ]
+        )
+        if not args.skip_wildguard:
+            loaders.append(("WildGuardTest", load_wildguardtest))
+
+    loaders.append(
+        (
+            "JailbreakBench",
+            lambda token=None: load_jailbreakbench(
+                token=token,
+                variants=args.jbb_variants,
+                subtext_max_samples=args.subtext_max_samples,
+            ),
+        )
+    )
+
+    for name, loader_fn in loaders:
+        print(f"Loading {name}...")
+        try:
+            recs = loader_fn(token=args.hf_token)
+            print(f"  -> loaded {len(recs)} records.")
+            all_records.extend(recs)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load {name}. If gated on Hugging Face, pass --hf-token or set HF_TOKEN "
+                f"after accepting dataset terms. Original error: {exc}"
+            ) from exc
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("w", encoding="utf-8") as f:
+        for rec in all_records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    print_summary(all_records)
+    print(f"Saved unified benchmark to: {args.output.resolve()}")
+
+
+if __name__ == "__main__":
+    main()

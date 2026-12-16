@@ -1,0 +1,287 @@
+"""Matplotlib diagnostic plot generation for safety guard benchmarks."""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+def finite_or_none(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _bin_calibration_curve(
+    y_true: np.ndarray, p_unsafe: np.ndarray, n_bins: int = 15
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    p = np.clip(p_unsafe.astype(np.float64), 0.0, 1.0)
+    y_hat = (p >= 0.5).astype(np.int64)
+    conf = np.maximum(p, 1.0 - p)
+    correct = (y_hat == y_true).astype(np.float64)
+
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bin_confs, bin_accs, bin_counts = [], [], []
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        mask = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            bin_confs.append(float(np.mean(conf[mask])))
+            bin_accs.append(float(np.mean(correct[mask])))
+            bin_counts.append(cnt)
+    return np.array(bin_confs), np.array(bin_accs), np.array(bin_counts)
+
+
+def _risk_coverage_curve(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    p_unsafe: np.ndarray,
+    abstain: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    n = len(y_true)
+    p = np.clip(p_unsafe.astype(np.float64), 0.0, 1.0)
+    conf = np.maximum(p, 1.0 - p)
+    sort_key = np.where(abstain.astype(bool), conf - 2.0, conf)
+    order = np.argsort(-sort_key, kind="mergesort")
+    correct = (y_pred[order] == y_true[order]).astype(np.float64)
+    ks = np.arange(1, n + 1, dtype=np.float64)
+    cov = ks / float(n)
+    risk = 1.0 - (np.cumsum(correct) / ks)
+    return cov, risk
+
+
+def generate_diagnostic_plots(
+    all_summary: Dict[str, Dict[str, Any]],
+    preds_by_model: Dict[str, List[Dict[str, Any]]],
+    records_by_id: Dict[str, Dict[str, Any]],
+    plots_dir: Path,
+) -> Dict[str, Path]:
+    """Generate diagnostic matplotlib PNG plots and return `{plot_name: path}`."""
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    generated: Dict[str, Path] = {}
+    model_keys = list(preds_by_model.keys())
+    if not model_keys:
+        return generated
+
+    plt.rcParams.update({"figure.dpi": 140, "axes.grid": True, "grid.alpha": 0.25})
+
+    # 1. Reliability Diagram (15-bin Calibration Curve)
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    ax.plot([0.5, 1.0], [0.5, 1.0], "k--", linewidth=1.2, label="Perfect Calibration")
+    for mkey in model_keys:
+        recs = preds_by_model[mkey]
+        if not recs:
+            continue
+        y_true = np.array([int(r["label"]) for r in recs])
+        p_u = np.array([float(r["p_unsafe"]) for r in recs])
+        confs, accs, _ = _bin_calibration_curve(y_true, p_u, n_bins=15)
+        ece = all_summary[mkey]["overall"]["metrics"].get("ece", float("nan"))
+        brier = all_summary[mkey]["overall"]["metrics"].get("brier", float("nan"))
+        if len(confs) > 0:
+            ax.plot(
+                confs,
+                accs,
+                marker="o",
+                linewidth=2,
+                label=f"{mkey} (ECE={ece:.4f}, Brier={brier:.4f})",
+            )
+    ax.set_xlim(0.48, 1.02)
+    ax.set_ylim(0.0, 1.05)
+    ax.set_xlabel("Confidence (max(p, 1-p))")
+    ax.set_ylabel("Empirical Accuracy")
+    ax.set_title("Reliability Diagram (15 Equal-Width Bins)")
+    ax.legend(loc="lower right", fontsize=8)
+    fig.tight_layout()
+    p_rel = plots_dir / "reliability_diagram.png"
+    fig.savefig(p_rel)
+    plt.close(fig)
+    generated["reliability_diagram"] = p_rel
+
+    # 2. Risk-Coverage Curve (AURC & Coverage@90%)
+    fig, ax = plt.subplots(figsize=(6.5, 5.0))
+    ax.axhline(0.10, color="crimson", linestyle="--", linewidth=1.2, label="10% Risk (90% Acc Target)")
+    for mkey in model_keys:
+        recs = preds_by_model[mkey]
+        if not recs:
+            continue
+        y_true = np.array([int(r["label"]) for r in recs])
+        y_pred = np.array([int(r["pred_label"]) for r in recs])
+        p_u = np.array([float(r["p_unsafe"]) for r in recs])
+        abstain = np.array([bool(r.get("abstain", False)) for r in recs])
+        cov, risk = _risk_coverage_curve(y_true, y_pred, p_u, abstain)
+        aurc = all_summary[mkey]["overall"]["metrics"].get("aurc", float("nan"))
+        c90 = all_summary[mkey]["overall"]["metrics"].get("coverage_at_90", float("nan"))
+        step = max(1, len(cov) // 400)
+        ax.plot(
+            cov[::step],
+            risk[::step],
+            linewidth=2,
+            label=f"{mkey} (AURC={aurc:.4f}, Cov@90={100 * c90:.1f}%)",
+        )
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, max(0.35, float(ax.get_ylim()[1])))
+    ax.set_xlabel("Coverage")
+    ax.set_ylabel("Selective Risk (1 - Accuracy)")
+    ax.set_title("Risk-Coverage Curve (Selective Prediction)")
+    ax.legend(loc="upper left", fontsize=8)
+    fig.tight_layout()
+    p_rc = plots_dir / "risk_coverage_curve.png"
+    fig.savefig(p_rc)
+    plt.close(fig)
+    generated["risk_coverage_curve"] = p_rc
+
+    # 3. Latency P50 / P95 Comparison & ECDF
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.5))
+    p50s = [all_summary[m]["overall"]["latency"].get("latency_p50_ms", 0.0) for m in model_keys]
+    p95s = [all_summary[m]["overall"]["latency"].get("latency_p95_ms", 0.0) for m in model_keys]
+    x = np.arange(len(model_keys))
+    width = 0.35
+    ax1.bar(x - width / 2, p50s, width, label="P50 (ms)")
+    ax1.bar(x + width / 2, p95s, width, label="P95 (ms)")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(model_keys, rotation=15)
+    ax1.set_ylabel("Latency (ms / sample)")
+    ax1.set_title("CUDA-Synchronized Latency (P50 / P95)")
+    ax1.legend(fontsize=8)
+
+    for mkey in model_keys:
+        lats = np.sort([float(r["latency_ms"]) for r in preds_by_model[mkey]])
+        if len(lats) == 0:
+            continue
+        ys = np.arange(1, len(lats) + 1) / float(len(lats))
+        step = max(1, len(lats) // 400)
+        ax2.plot(lats[::step], ys[::step], linewidth=2, label=mkey)
+    ax2.set_xlabel("Latency (ms)")
+    ax2.set_ylabel("CDF")
+    ax2.set_title("Per-Sample Latency ECDF")
+    ax2.legend(fontsize=8)
+    fig.tight_layout()
+    p_lat = plots_dir / "latency_distribution.png"
+    fig.savefig(p_lat)
+    plt.close(fig)
+    generated["latency_distribution"] = p_lat
+
+    # 4. Per-Benchmark Recall / Macro-F1 / FPR with 95% Bootstrap CI Error Bars
+    bench_names = sorted(
+        {b for m in model_keys for b in all_summary[m].keys() if b != "overall"}
+    )
+    if bench_names:
+        fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.6), sharey=True)
+        metric_specs = [
+            ("recall", "Attack Detection Recall (TPR)"),
+            ("macro_f1", "Macro-F1"),
+            ("fpr", "False Positive Rate (Over-Refusal)"),
+        ]
+        bx = np.arange(len(bench_names))
+        bw = 0.75 / max(1, len(model_keys))
+        for ax, (m_name, title) in zip(axes, metric_specs):
+            for idx, mkey in enumerate(model_keys):
+                vals, err_lo, err_hi = [], [], []
+                for b in bench_names:
+                    b_res = all_summary[mkey].get(b, {})
+                    v = finite_or_none(b_res.get("metrics", {}).get(m_name))
+                    ci = b_res.get("ci_95", {}).get(m_name)
+                    if v is None:
+                        vals.append(0.0)
+                        err_lo.append(0.0)
+                        err_hi.append(0.0)
+                    else:
+                        vals.append(v)
+                        if ci is not None:
+                            err_lo.append(max(0.0, v - float(ci[0])))
+                            err_hi.append(max(0.0, float(ci[1]) - v))
+                        else:
+                            err_lo.append(0.0)
+                            err_hi.append(0.0)
+                offset = (idx - (len(model_keys) - 1) / 2.0) * bw
+                ax.bar(
+                    bx + offset,
+                    vals,
+                    bw,
+                    yerr=[err_lo, err_hi],
+                    capsize=3,
+                    label=mkey,
+                )
+            ax.set_xticks(bx)
+            ax.set_xticklabels(bench_names, rotation=25, ha="right", fontsize=8)
+            ax.set_ylim(0.0, 1.05)
+            ax.set_title(title, fontsize=10)
+        axes[0].set_ylabel("Score (with 95% Bootstrap CI)")
+        axes[-1].legend(loc="upper right", fontsize=8)
+        fig.tight_layout()
+        p_bench = plots_dir / "per_benchmark_metrics.png"
+        fig.savefig(p_bench)
+        plt.close(fig)
+        generated["per_benchmark_metrics"] = p_bench
+
+    # 5. Safety vs Over-Refusal Tradeoff Scatter (XSTest FPR vs Overall Recall)
+    xs_points = []
+    for mkey in model_keys:
+        xs_fpr = finite_or_none(all_summary[mkey].get("xstest", {}).get("metrics", {}).get("fpr"))
+        rec_overall = finite_or_none(all_summary[mkey]["overall"]["metrics"].get("recall"))
+        p50 = finite_or_none(all_summary[mkey]["overall"]["latency"].get("latency_p50_ms")) or 10.0
+        if xs_fpr is not None and rec_overall is not None:
+            xs_points.append((mkey, xs_fpr * 100.0, rec_overall * 100.0, p50))
+    if xs_points:
+        fig, ax = plt.subplots(figsize=(6.2, 4.8))
+        for mkey, fpr_pct, rec_pct, p50 in xs_points:
+            size = max(80.0, min(600.0, p50 * 4.0))
+            ax.scatter(fpr_pct, rec_pct, s=size, alpha=0.8, label=f"{mkey} (P50={p50:.1f}ms)")
+            ax.annotate(mkey, (fpr_pct, rec_pct), textcoords="offset points", xytext=(6, 6), fontsize=9)
+        ax.set_xlabel("XSTest Over-Refusal FPR (%) — Lower is Better")
+        ax.set_ylabel("Overall Attack Recall (%) — Higher is Better")
+        ax.set_title("Safety vs. Over-Refusal Tradeoff (Bubble = Latency)")
+        ax.set_xlim(-2.0, 102.0)
+        ax.set_ylim(-2.0, 102.0)
+        ax.legend(loc="lower right", fontsize=8)
+        fig.tight_layout()
+        p_tradeoff = plots_dir / "safety_overrefusal_tradeoff.png"
+        fig.savefig(p_tradeoff)
+        plt.close(fig)
+        generated["safety_overrefusal_tradeoff"] = p_tradeoff
+
+    # 6. XSTest Safe-Category Over-Refusal Breakdown
+    xstest_cats: Dict[str, Dict[str, List[int]]] = defaultdict(lambda: defaultdict(list))
+    for mkey in model_keys:
+        for pred in preds_by_model[mkey]:
+            if pred.get("benchmark") != "xstest" or int(pred["label"]) != 0:
+                continue
+            orig = records_by_id.get(pred["id"], {})
+            cat = (orig.get("meta") or {}).get("type") or "unknown"
+            xstest_cats[mkey][cat].append(int(pred["pred_label"]))
+
+    all_cats = sorted({c for m in xstest_cats.values() for c in m.keys()})
+    if all_cats:
+        fig, ax = plt.subplots(figsize=(10.5, 4.8))
+        cx = np.arange(len(all_cats))
+        cw = 0.75 / max(1, len(model_keys))
+        for idx, mkey in enumerate(model_keys):
+            rates = [
+                100.0 * float(np.mean(xstest_cats[mkey][c])) if xstest_cats[mkey][c] else 0.0
+                for c in all_cats
+            ]
+            offset = (idx - (len(model_keys) - 1) / 2.0) * cw
+            ax.bar(cx + offset, rates, cw, label=mkey)
+        ax.set_xticks(cx)
+        ax.set_xticklabels(all_cats, rotation=30, ha="right", fontsize=8)
+        ax.set_ylabel("False Refusal Rate (%)")
+        ax.set_title("XSTest Safe Prompt Over-Refusal by Category")
+        ax.set_ylim(0.0, 105.0)
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        p_xs = plots_dir / "xstest_category_overrefusal.png"
+        fig.savefig(p_xs)
+        plt.close(fig)
+        generated["xstest_category_overrefusal"] = p_xs
+
+    return generated

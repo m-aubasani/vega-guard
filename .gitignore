@@ -1,0 +1,22 @@
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Editors / IDEs
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Generated benchmark artifacts
+data/
+results/
+
+# Environment / logs
+.env
+*.log
+knowledge/design/proposal.md
