@@ -1,10 +1,13 @@
 torch>=2.2.0
-transformers>=4.51.0
+transformers>=4.55.0
 accelerate>=0.30.0
 datasets>=2.18.0
 huggingface_hub>=0.23.0
-gliner2[local]>=0.1.0
+safetensors>=0.4.3
+bitsandbytes>=0.43.0
 vegaml>=0.1.0
+laya>=0.1.0
+llm-siren>=0.1.0
 numpy>=1.26.0
 pandas>=2.1.0
 scikit-learn>=1.4.0

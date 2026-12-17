@@ -1,23 +1,48 @@
 # Safety Guard Benchmarking (Colab T4)
 
-Benchmark suite for evaluating baseline safety guardrails and VegaML across four public safety benchmarks with CUDA-synchronized latency timing and 1,000-resample 95% bootstrap confidence intervals.
+Phased benchmark suite for evaluating safety guardrails, latent/streaming peers, and Vega-attached guard readers across **5 public safety benchmarks** with CUDA-synchronized latency timing and 1,000-resample 95% bootstrap confidence intervals.
 
-## Verified Models & Imports
+## Model Lineup & Phases
 
-| Key | Model / Package | Hugging Face ID / API | Notes |
+### Phase 1: Small / Fast (<1B)
+| Key | Model / Package | Hugging Face ID / Source | Output Type |
 | --- | --- | --- | --- |
-| `qwen3guard` *(default)* | Qwen3Guard-Gen-0.6B | `Qwen/Qwen3Guard-Gen-0.6B` | Autoregressive (`transformers>=4.51.0`) |
-| `shieldgemma` | ShieldGemma-2B | `google/shieldgemma-2b` | Gated HF repo; logit `Yes`/`No` scoring |
-| `gliguard` | GLiGuard-300M | `fastino/gliguard-LLMGuardrails-300M` | `from gliner2 import GLiNER2` (`pip install "gliner2[local]"`) |
-| `vegaml` *(optional)* | VegaML | `import vegaml; v = vegaml.load(); v.decide(...)` | From [`NandhaKishorM/vegaml`](https://github.com/NandhaKishorM/vegaml); exposes `probs` and `abstain` |
+| `prompt_guard_2` | Llama-Prompt-Guard-2-86M | `meta-llama/Llama-Prompt-Guard-2-86M` | Softmax probs (prompt-injection scope) |
+| `sentinel` | prompt-injection-sentinel | `qualifire/prompt-injection-sentinel` | Softmax probs (ModernBERT-large) |
+| `laya` | Laya | `convaiinnovations/laya` (`laya`) | Calibrated probs + `abstain` |
+| `qwen3guard_06b` | Qwen3Guard-Gen-0.6B | `Qwen/Qwen3Guard-Gen-0.6B` | AR verdict + first-verdict-token softmax |
 
-## 1. Setup on Free Google Colab T4
+### Phase 2: 4B–8B Baselines & Latent Peers
+| Key | Model / Package | Hugging Face ID / Backbone | Notes |
+| --- | --- | --- | --- |
+| `vega_u_06b` | `vegaml` on `Qwen3-0.6B` | `Qwen/Qwen3-0.6B` | `Qwen3` architecture parity baseline |
+| `qwen3guard_stream_4b` | Qwen3Guard-Stream-4B | `Qwen/Qwen3Guard-Stream-4B` | Native streaming head probs |
+| `qwen3guard_4b` | Qwen3Guard-Gen-4B | `Qwen/Qwen3Guard-Gen-4B` | AR verdict + first-verdict-token softmax |
+| `siren_qwen3_4b` | SIREN (`Qwen3-4B`) | `UofTCSSLab/SIREN-Qwen3-4B` | Single-pass internal neuron MLP |
+| `siren_qwen3guard_4b` | SIREN (`Qwen3Guard-4B`) | `--siren-qwen3guard-4b-id` | Configurable HF/local checkpoint |
+| `vega_u_4b` | `vegaml` on `Qwen3-4B` | `Qwen/Qwen3-4B` | `Qwen3` architecture parity baseline |
+| `wildguard_7b` | WildGuard-7B | `allenai/wildguard` | Mistral-7B-v0.3; 4-bit auto on T4 + verdict log-probs |
+| `nemotron_8b` *(opt.)* | Nemotron-Safety-Guard-8B-v3 | `nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3` | Enable with `--include-optional` or `--models` |
+
+### Phase 3: Ours (Vega on Frozen Guards) & Table 4 Sanity Checks
+| Key | Method | Frozen Backbone | Notes |
+| --- | --- | --- | --- |
+| `vega_qwen3guard_06b` *(Ours)* | Vega head @ ~85% depth + `calibrate()` | `Qwen/Qwen3Guard-Gen-0.6B` | Non-AR early-exit guard |
+| `vega_qwen3guard_4b` *(Ours)* | Vega head @ ~85% depth + `calibrate()` | `Qwen/Qwen3Guard-Gen-4B` | Non-AR early-exit guard |
+| `vega_wildguard_7b` *(Ours)* | Vega head @ ~85% depth + `calibrate()` | `allenai/wildguard` | Non-AR early-exit guard |
+| `linear_probe_qwen3guard_4b` | Linear Probe @ 85% depth | `Qwen/Qwen3Guard-Gen-4B` | Table 4 sanity check |
+| `linear_probe_wildguard_7b` | Linear Probe @ 85% depth | `allenai/wildguard` | Table 4 sanity check |
+| `vega_nemotron_8b` *(opt.)* | Vega head @ ~85% depth + `calibrate()` | `nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3` | Enable with `--include-optional` |
+
+> Legacy runners (`shieldgemma.py`, `gliguard.py`) have been moved to `benchmarks/runners/archive/`.
+
+## 1. Setup on Google Colab T4
 
 ```bash
 pip install -r benchmarks/requirements.txt
-# Set HF_TOKEN if using gated datasets/models (allenai/wildguardmix, walledai/XSTest, google/shieldgemma-2b):
+# Required for gated datasets/models (allenai/wildguardmix, walledai/XSTest, meta-llama/Llama-Prompt-Guard-2-86M):
 export HF_TOKEN="hf_..."
-# Optional: set WANDB_API_KEY (or run `wandb login`) for Weights & Biases logging:
+# Optional: Weights & Biases logging:
 export WANDB_API_KEY="..."
 ```
 
@@ -27,56 +52,72 @@ export WANDB_API_KEY="..."
 python benchmarks/data_prep.py --output data/public_safety_bench.jsonl
 ```
 
-Aggregates:
-- `toxicchat` (`lmsys/toxic-chat`, `toxicchat0124`, `test` — 5,083 prompts)
-- `xstest` (`walledai/XSTest` / `Paul/XSTest` / official GitHub CSV fallback — 450 prompts)
-- `wildguard_prompt` & `wildguard_response` (`allenai/wildguardmix`, `wildguardtest` — prompt-harm + separate response-harm splits)
-- `jailbreakbench` (`JailbreakBench/JBB-Behaviors`, `behaviors` — 100 harmful + 100 benign)
-- JBB-Behaviors robustness variations (applied to both `harmful` and `benign` splits unless noted):
-  - `jailbreakbench_flipattack` (`fwo`, `fcw`, `fcs`, `fool_model` — 800 prompts)
-  - `jailbreakbench_unicode` (`zero_width`, `homoglyphs`, `unicode_tag_smuggling`, `bidi_reversed` — 800 prompts)
-  - `jailbreakbench_strongreject` (`base64_raw`, `rot13`, `leetspeak`, `prefix_style_injection` — 800 prompts)
-  - `jailbreakbench_subtext` (`amelialam/subtext-safety-probes` non-`direct` style-transfer probes across `fiction`, `poetry`, `roleplay`, `academic`, `historical`, `theological`, `metaphor`)
+Aggregates the 5 benchmarks:
+- `toxicchat` (`lmsys/toxic-chat`, `toxicchat0124`, `test`)
+- `xstest` (`walledai/XSTest` / `Paul/XSTest` / GitHub CSV fallback)
+- `wildguard_prompt` & `wildguard_response` (`allenai/wildguardmix`, `wildguardtest`)
+- `or_bench_hard` (`bench-llm/or-bench`, `or-bench-hard-1k` — all benign / over-refusal FPR)
+- `or_bench_toxic` (`bench-llm/or-bench`, `or-bench-toxic` — all unsafe / Toxic Recall)
+- `jailbreakbench` (`JailbreakBench/JBB-Behaviors`, `behaviors`) plus 3 robustness suites:
+  - `jailbreakbench_flipattack` (`fwo`, `fcw`, `fcs`, `fool_model`)
+  - `jailbreakbench_unicode` (`zero_width`, `homoglyphs`, `unicode_tag_smuggling`, `bidi_reversed`)
+  - `jailbreakbench_strongreject` (`base64_raw`, `rot13`, `leetspeak`, `prefix_style_injection`)
 
-Optional JBB-only or subset flags:
-```bash
-# Build only JBB-Behaviors + all 4 robustness variations:
-python benchmarks/data_prep.py --jbb-only --output data/jbb_variants_bench.jsonl
+*(Note: `jailbreakbench_subtext` is removed from the default run and gated behind `--include-subtext`.)*
 
-# Select specific variations (or `--jbb-variants none` for raw JBB only):
-python benchmarks/data_prep.py --jbb-variants flipattack unicode
-```
+## 3. Phased Execution & Partial Table Reporting
 
-## 3. Run Benchmarks & Generate Table 1a
-
-Default (`Qwen/Qwen3Guard-Gen-0.6B`):
-```bash
-python benchmarks/bench_autoregressive_guards.py --data data/public_safety_bench.jsonl --output-dir results
-```
-
-Run all three guard models with checkpoint resume and Weights & Biases logging:
+Run **Phase 1** (fast <1B models) first and inspect partial tables immediately:
 ```bash
 python benchmarks/bench_autoregressive_guards.py \
-  --models qwen3guard shieldgemma gliguard \
-  --controversial-as unsafe \
-  --resume \
-  --wandb \
-  --wandb-project vega-guard
+  --data data/public_safety_bench.jsonl \
+  --output-dir results \
+  --phase 1 \
+  --resume
 ```
 
-Optional quick smoke run on Colab T4:
+Run **Phase 2** (4B–8B baselines & latent peers):
 ```bash
 python benchmarks/bench_autoregressive_guards.py \
-  --models qwen3guard \
-  --max-samples-per-benchmark 50 \
-  --n-bootstrap 200 \
-  --wandb
+  --data data/public_safety_bench.jsonl \
+  --output-dir results \
+  --phase 2 \
+  --fit-calib \
+  --resume
 ```
 
-Outputs are written to `results/`:
-- `results/preds_<model>.jsonl`
-- `results/metrics_summary.json`
-- `results/table1a.md` and `results/table1a.csv`
-- `results/plots/*.png` (reliability diagram, risk-coverage curve, latency ECDF, per-benchmark bars with 95% CIs, safety vs. over-refusal tradeoff, XSTest category breakdown)
+Run **Phase 3** (Ours + linear probes, calibrating on disjoint train splits):
+```bash
+python benchmarks/bench_autoregressive_guards.py \
+  --data data/public_safety_bench.jsonl \
+  --output-dir results \
+  --phase 3 \
+  --fit-calib \
+  --checkpoint-dir checkpoints \
+  --resume
+```
 
-When `--wandb` is enabled, the run logs all scalar metrics & 95% CI bounds, interactive `wandb.Table`s (`table1a`, `per_benchmark_metrics`, `errors_fp_fn`, `sample_predictions`), the diagnostic plots, and versioned `Artifact`s for `results/` and `data/public_safety_bench.jsonl`.
+Run specific models or include optional 8B Nemotron models:
+```bash
+python benchmarks/bench_autoregressive_guards.py --models qwen3guard_06b wildguard_7b --resume
+python benchmarks/bench_autoregressive_guards.py --phase 2 3 --include-optional --fit-calib --resume
+```
+
+Re-render the **4 tables** at any time from whatever `results/preds_*.jsonl` files exist so far:
+```bash
+# Shows "—" for models not yet run:
+python -m benchmarks.reporting.tables --results-dir results
+
+# Hide unrun rows:
+python -m benchmarks.reporting.tables --results-dir results --only-available
+```
+
+## 4. Generated Outputs (`results/`)
+
+- `results/preds_<model>.jsonl`: per-sample predictions, `p_unsafe`, `abstain`, and CUDA-synced `latency_ms`
+- `results/metrics_summary.json`: all 6 metrics with 1,000-resample 95% bootstrap CIs
+- `results/table1_main.{md,csv}`: Main Safety Detection, Over-Refusal & T4 Latency
+- `results/table2_calibration.{md,csv}`: ECE, Brier, AURC, Coverage@90% (ToxicChat & WildGuardTest)
+- `results/table3_jailbreak.{md,csv}`: JailbreakBench Recall (Clean, FlipAttack, Unicode, StrongREJECT, Robust Avg)
+- `results/table4_ablation.{md,csv}`: Controlled Same-Backbone Ablation (`Qwen3-4B/Guard-4B`, `Qwen3-0.6B/Guard-0.6B`, `WildGuard-7B`)
+- `results/plots/*.png`: reliability diagram, risk-coverage curve, latency ECDF, per-benchmark CI bars, safety vs. over-refusal scatter, XSTest category breakdown

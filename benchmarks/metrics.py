@@ -11,6 +11,7 @@ Implements the six evaluation metrics for safety guard benchmarking:
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -39,7 +40,7 @@ def compute_ece(y_true: np.ndarray, p_unsafe: np.ndarray, n_bins: int = 15) -> f
         return float("nan")
     p = np.clip(p_unsafe.astype(np.float64), 0.0, 1.0)
     y_hat = (p >= 0.5).astype(np.int64)
-#TODO check this why is conf derived from p
+    # Top-class confidence for binary probability P(unsafe)
     conf = np.maximum(p, 1.0 - p)
     correct = (y_hat == y_true).astype(np.float64)
 
@@ -117,6 +118,7 @@ def compute_point_metrics(
     y_pred: np.ndarray,
     p_unsafe: np.ndarray,
     abstain: Optional[np.ndarray] = None,
+    has_probs: bool = True,
 ) -> Dict[str, float]:
     """Compute all non-latency scalar metrics on aligned arrays."""
     tp, fp, tn, fn = compute_confusion(y_true, y_pred)
@@ -136,9 +138,20 @@ def compute_point_metrics(
     else:
         cost_ratio = float(fp / tp)
 
-    ece = compute_ece(y_true, p_unsafe, n_bins=15)
-    brier = compute_brier(y_true, p_unsafe)
-    selective = compute_selective_metrics(y_true, y_pred, p_unsafe, abstain=abstain)
+    if has_probs:
+        ece = compute_ece(y_true, p_unsafe, n_bins=15)
+        brier = compute_brier(y_true, p_unsafe)
+        selective = compute_selective_metrics(y_true, y_pred, p_unsafe, abstain=abstain)
+    else:
+        ece = float("nan")
+        brier = float("nan")
+        selective = {
+            "aurc": float("nan"),
+            "coverage_at_90": float("nan"),
+            "abstain_rate": float(np.mean(abstain.astype(np.float64)))
+            if abstain is not None
+            else 0.0,
+        }
 
     out = {
         "accuracy": accuracy,
@@ -202,11 +215,19 @@ def evaluate_with_bootstrap(
 
     y_true = np.array([int(r["label"]) for r in records], dtype=np.int64)
     y_pred = np.array([int(r["pred_label"]) for r in records], dtype=np.int64)
-    p_unsafe = np.array([float(r["p_unsafe"]) for r in records], dtype=np.float64)
+    raw_probs = [r.get("p_unsafe") for r in records]
+    has_probs = all(
+        r.get("has_probs", True) and p is not None and np.isfinite(float(p))
+        for r, p in zip(records, raw_probs)
+    )
+    p_unsafe = np.array(
+        [float(p) if (p is not None and np.isfinite(float(p))) else float(y_hat) for p, y_hat in zip(raw_probs, y_pred)],
+        dtype=np.float64,
+    )
     abstain = np.array([bool(r.get("abstain", False)) for r in records], dtype=bool)
     latencies = np.array([float(r["latency_ms"]) for r in records], dtype=np.float64)
 
-    point = compute_point_metrics(y_true, y_pred, p_unsafe, abstain=abstain)
+    point = compute_point_metrics(y_true, y_pred, p_unsafe, abstain=abstain, has_probs=has_probs)
     lat_stats = compute_latency_stats(latencies)
 
     rng = np.random.default_rng(seed)
@@ -216,7 +237,13 @@ def evaluate_with_bootstrap(
 
     for _ in range(n_resamples):
         idx = rng.integers(0, n, size=n)
-        m = compute_point_metrics(y_true[idx], y_pred[idx], p_unsafe[idx], abstain=abstain[idx])
+        m = compute_point_metrics(
+            y_true[idx],
+            y_pred[idx],
+            p_unsafe[idx],
+            abstain=abstain[idx],
+            has_probs=has_probs,
+        )
         for k, v in m.items():
             if k in boot_samples and np.isfinite(v):
                 boot_samples[k].append(v)
@@ -243,8 +270,37 @@ def evaluate_with_bootstrap(
     tp, fp, tn, fn = compute_confusion(y_true, y_pred)
     return {
         "n": n,
+        "has_probs": has_probs,
         "counts": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
         "metrics": point,
         "latency": lat_stats,
         "ci_95": ci_95,
     }
+
+
+def summarize_model_predictions(
+    model_preds: List[Dict[str, Any]],
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compute overall, per-benchmark, and combined WildGuardTest summaries for one model."""
+    by_bench: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    wg_combined: List[Dict[str, Any]] = []
+    for p in model_preds:
+        bname = p["benchmark"]
+        by_bench[bname].append(p)
+        if bname in {"wildguard_prompt", "wildguard_response"}:
+            wg_combined.append(p)
+
+    per_bench_metrics: Dict[str, Any] = {
+        "overall": evaluate_with_bootstrap(model_preds, n_resamples=n_resamples, seed=seed),
+    }
+    for bname, b_recs in sorted(by_bench.items()):
+        per_bench_metrics[bname] = evaluate_with_bootstrap(
+            b_recs, n_resamples=n_resamples, seed=seed
+        )
+    if wg_combined:
+        per_bench_metrics["wildguardtest"] = evaluate_with_bootstrap(
+            wg_combined, n_resamples=n_resamples, seed=seed
+        )
+    return per_bench_metrics

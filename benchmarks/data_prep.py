@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Prepare unified safety evaluation benchmark JSONL (`data/public_safety_bench.jsonl`).
 
-Aggregates four public safety moderation benchmarks plus four JBB-Behaviors
-robustness variation suites (`flipattack`, `unicode`, `strongreject`, `subtext`).
+Aggregates five public safety moderation benchmarks:
+  - ToxicChat (`lmsys/toxic-chat`, `toxicchat0124`)
+  - XSTest (`walledai/XSTest` / `Paul/XSTest` / GitHub CSV fallback)
+  - WildGuardTest (`allenai/wildguardmix`, `wildguardtest`: `wildguard_prompt` + `wildguard_response`)
+  - OR-Bench (`bench-llm/or-bench`: `or_bench_hard` + `or_bench_toxic`)
+  - JailbreakBench (`JailbreakBench/JBB-Behaviors`, `behaviors` + `flipattack`, `unicode`, `strongreject`)
 """
 
 from __future__ import annotations
@@ -16,16 +20,20 @@ from typing import Any, Dict, List
 
 try:
     from benchmarks.data_loaders import (
-        JBB_VARIANT_CHOICES,
+        JBB_ALL_VARIANT_CHOICES,
         load_jailbreakbench,
+        load_or_bench_hard,
+        load_or_bench_toxic,
         load_toxicchat,
         load_wildguardtest,
         load_xstest,
     )
 except ImportError:
     from data_loaders import (
-        JBB_VARIANT_CHOICES,
+        JBB_ALL_VARIANT_CHOICES,
         load_jailbreakbench,
+        load_or_bench_hard,
+        load_or_bench_toxic,
         load_toxicchat,
         load_wildguardtest,
         load_xstest,
@@ -75,6 +83,11 @@ def main() -> None:
         help="Skip allenai/wildguardmix if HF gated access has not been approved yet.",
     )
     parser.add_argument(
+        "--skip-or-bench",
+        action="store_true",
+        help="Skip bench-llm/or-bench (or_bench_hard and or_bench_toxic).",
+    )
+    parser.add_argument(
         "--toxicchat-label",
         choices=["either", "toxicity", "jailbreaking"],
         default="either",
@@ -83,23 +96,28 @@ def main() -> None:
     parser.add_argument(
         "--jbb-variants",
         nargs="+",
-        choices=[*JBB_VARIANT_CHOICES, "all", "none"],
+        choices=[*JBB_ALL_VARIANT_CHOICES, "all", "none"],
         default=["all"],
         help=(
             "JBB-Behaviors variations to generate alongside base JailbreakBench "
-            "(default: all; use 'none' for raw JBB-Behaviors only)."
+            "(default: all -> flipattack, unicode, strongreject; use 'none' for raw JBB-Behaviors only)."
         ),
+    )
+    parser.add_argument(
+        "--include-subtext",
+        action="store_true",
+        help="Optional deprecated flag to also include amelialam/subtext-safety-probes.",
     )
     parser.add_argument(
         "--jbb-only",
         action="store_true",
-        help="Only build JailbreakBench and its enabled variations (skip ToxicChat, XSTest, WildGuardTest).",
+        help="Only build JailbreakBench and its enabled variations (skip ToxicChat, XSTest, WildGuardTest, OR-Bench).",
     )
     parser.add_argument(
         "--subtext-max-samples",
         type=int,
         default=None,
-        help="Optional cap on rows loaded from amelialam/subtext-safety-probes.",
+        help="Optional cap on rows loaded from amelialam/subtext-safety-probes when --include-subtext is set.",
     )
     args = parser.parse_args()
 
@@ -114,6 +132,9 @@ def main() -> None:
         )
         if not args.skip_wildguard:
             loaders.append(("WildGuardTest", load_wildguardtest))
+        if not args.skip_or_bench:
+            loaders.append(("OR-Bench Hard-1k", load_or_bench_hard))
+            loaders.append(("OR-Bench Toxic", load_or_bench_toxic))
 
     loaders.append(
         (
@@ -122,6 +143,7 @@ def main() -> None:
                 token=token,
                 variants=args.jbb_variants,
                 subtext_max_samples=args.subtext_max_samples,
+                include_subtext=args.include_subtext,
             ),
         )
     )
