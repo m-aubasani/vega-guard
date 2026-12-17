@@ -34,7 +34,7 @@ Phased benchmark suite for evaluating safety guardrails, latent/streaming peers,
 | `linear_probe_wildguard_7b` | Linear Probe @ 85% depth | `allenai/wildguard` | Table 4 sanity check |
 | `vega_nemotron_8b` *(opt.)* | Vega head @ ~85% depth + `calibrate()` | `nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3` | Enable with `--include-optional` |
 
-> Legacy runners (`shieldgemma.py`, `gliguard.py`) have been moved to `benchmarks/runners/archive/`.
+> Legacy runners (`shieldgemma.py`, `gliguard.py`) have been removed.
 
 ## 1. Setup on Google Colab T4
 

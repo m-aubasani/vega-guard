@@ -28,10 +28,7 @@ vega-guard/
 │   │   ├── wildguard.py              # wildguard_7b
 │   │   ├── nemotron.py               # nemotron_8b (optional)
 │   │   ├── vegaml.py                 # vega_u_*, vega_qwen3guard_*, vega_wildguard_7b, vega_nemotron_8b
-│   │   ├── linear_probe.py           # linear_probe_qwen3guard_4b, linear_probe_wildguard_7b
-│   │   └── archive/
-│   │       ├── shieldgemma.py
-│   │       └── gliguard.py
+│   │   └── linear_probe.py           # linear_probe_qwen3guard_4b, linear_probe_wildguard_7b
 │   └── reporting/
 │       ├── tables.py                 # table1_main, table2_calibration, table3_jailbreak, table4_ablation
 │       ├── plots.py
