@@ -1,4 +1,4 @@
-"""Weights & Biases run initialization, tables, plots, and artifact logging."""
+"""Weights & Biases run initialization, 4-table logging, plots, and artifact logging."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .plots import finite_or_none
+from .tables import generate_all_tables
 
 
 def init_wandb_run(args: Any, extra_config: Dict[str, Any]) -> Any:
@@ -16,6 +17,7 @@ def init_wandb_run(args: Any, extra_config: Dict[str, Any]) -> Any:
         "benchmarks": args.benchmarks or "all",
         "controversial_as": args.controversial_as,
         "dtype": args.dtype,
+        "quantization": getattr(args, "quantization", "auto"),
         "max_new_tokens": args.max_new_tokens,
         "n_warmup": args.n_warmup,
         "n_bootstrap": args.n_bootstrap,
@@ -49,7 +51,6 @@ def log_results_to_wandb(
 
     scalar_payload: Dict[str, Any] = {}
     per_bench_rows: List[List[Any]] = []
-    table1a_rows: List[List[Any]] = []
 
     for model_key, per_bench in all_summary.items():
         for bname, stats in per_bench.items():
@@ -96,48 +97,12 @@ def log_results_to_wandb(
                 ]
             )
 
-        ov_m = per_bench.get("overall", {}).get("metrics", {})
-        ov_lat = per_bench.get("overall", {}).get("latency", {})
-        xs_fpr = per_bench.get("xstest", {}).get("metrics", {}).get("fpr")
-        tc_cost = per_bench.get("toxicchat", {}).get("metrics", {}).get("cost_ratio")
-        table1a_rows.append(
-            [
-                model_key,
-                model_registry.get(model_key, model_key),
-                finite_or_none(ov_m.get("accuracy")),
-                finite_or_none(ov_m.get("recall")),
-                finite_or_none(ov_m.get("macro_f1")),
-                finite_or_none(xs_fpr),
-                finite_or_none(tc_cost),
-                finite_or_none(ov_m.get("ece")),
-                finite_or_none(ov_m.get("brier")),
-                finite_or_none(ov_m.get("aurc")),
-                finite_or_none(ov_m.get("coverage_at_90")),
-                finite_or_none(ov_lat.get("latency_p50_ms")),
-                finite_or_none(ov_lat.get("latency_p95_ms")),
-            ]
-        )
-
     run.log(scalar_payload)
 
-    table1a = wandb.Table(
-        columns=[
-            "model",
-            "hf_model_id",
-            "overall_accuracy",
-            "overall_recall",
-            "overall_macro_f1",
-            "xstest_fpr",
-            "toxicchat_cost_ratio",
-            "ece_15bin",
-            "brier",
-            "aurc",
-            "coverage_at_90",
-            "latency_p50_ms",
-            "latency_p95_ms",
-        ],
-        data=table1a_rows,
+    generated_tables = generate_all_tables(
+        all_summary, output_dir, only_available=False, print_tables=False
     )
+
     per_bench_table = wandb.Table(
         columns=[
             "model",
@@ -224,11 +189,14 @@ def log_results_to_wandb(
     )
 
     log_dict: Dict[str, Any] = {
-        "tables/table1a": table1a,
         "tables/per_benchmark_metrics": per_bench_table,
         "tables/errors_fp_fn": errors_table,
         "tables/sample_predictions": preds_table,
     }
+    for tname, tinfo in generated_tables.items():
+        log_dict[f"tables/{tname}"] = wandb.Table(
+            columns=tinfo["headers"], data=tinfo["rows"]
+        )
 
     for plot_name, plot_path in plot_paths.items():
         if plot_path.exists():
@@ -240,9 +208,20 @@ def log_results_to_wandb(
         res_art = wandb.Artifact(
             name=f"safety-bench-results-{run.id}",
             type="evaluation",
-            description="Table 1a, bootstrap metrics JSON, per-sample predictions, and diagnostic plots.",
+            description="4-table summaries, bootstrap metrics JSON, per-sample predictions, and diagnostic plots.",
         )
-        for fname in ("table1a.md", "table1a.csv", "metrics_summary.json"):
+        artifact_files = (
+            "table1_main.md",
+            "table1_main.csv",
+            "table2_calibration.md",
+            "table2_calibration.csv",
+            "table3_jailbreak.md",
+            "table3_jailbreak.csv",
+            "table4_ablation.md",
+            "table4_ablation.csv",
+            "metrics_summary.json",
+        )
+        for fname in artifact_files:
             fpath = output_dir / fname
             if fpath.exists():
                 res_art.add_file(str(fpath))
@@ -259,7 +238,7 @@ def log_results_to_wandb(
             data_art = wandb.Artifact(
                 name="public_safety_bench",
                 type="dataset",
-                description="Unified ToxicChat + XSTest + WildGuardTest + JailbreakBench JSONL.",
+                description="Unified ToxicChat + XSTest + WildGuardTest + OR-Bench + JailbreakBench JSONL.",
             )
             data_art.add_file(str(data_path))
             run.log_artifact(data_art)

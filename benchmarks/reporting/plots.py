@@ -79,7 +79,11 @@ def generate_diagnostic_plots(
     fig, ax = plt.subplots(figsize=(6.5, 5.5))
     ax.plot([0.5, 1.0], [0.5, 1.0], "k--", linewidth=1.2, label="Perfect Calibration")
     for mkey in model_keys:
-        recs = preds_by_model[mkey]
+        recs = [
+            r
+            for r in preds_by_model[mkey]
+            if r.get("has_probs", True) and finite_or_none(r.get("p_unsafe")) is not None
+        ]
         if not recs:
             continue
         y_true = np.array([int(r["label"]) for r in recs])
@@ -111,7 +115,11 @@ def generate_diagnostic_plots(
     fig, ax = plt.subplots(figsize=(6.5, 5.0))
     ax.axhline(0.10, color="crimson", linestyle="--", linewidth=1.2, label="10% Risk (90% Acc Target)")
     for mkey in model_keys:
-        recs = preds_by_model[mkey]
+        recs = [
+            r
+            for r in preds_by_model[mkey]
+            if r.get("has_probs", True) and finite_or_none(r.get("p_unsafe")) is not None
+        ]
         if not recs:
             continue
         y_true = np.array([int(r["label"]) for r in recs])
