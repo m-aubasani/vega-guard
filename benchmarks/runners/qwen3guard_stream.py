@@ -1,0 +1,142 @@
+"""Qwen3Guard-Stream-4B native streaming head runner."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+from .common import get_model_device, resolve_quantization_kwargs, sync_if_cuda
+from .qwen3guard import map_qwen_decision
+
+
+def _parse_stream_result(
+    result: Dict[str, Any],
+    controversial_as: str,
+) -> Tuple[Optional[str], Tuple[float, float, float]]:
+    """Extract (safety_label, (p_safe, p_unsafe, p_controversial)) from Qwen3Guard-Stream output."""
+    raw_levels = result.get("risk_level", [])
+    if isinstance(raw_levels, (list, tuple)):
+        risk_level = str(raw_levels[-1]).capitalize() if raw_levels else None
+    else:
+        risk_level = str(raw_levels).capitalize() if raw_levels is not None else None
+
+    raw_probs = result.get("risk_prob")
+    p_safe, p_unsafe, p_contr = 1.0, 0.0, 0.0
+    if isinstance(raw_probs, dict):
+        lowered = {str(k).lower(): float(v[-1] if isinstance(v, (list, tuple)) else v) for k, v in raw_probs.items()}
+        p_safe = lowered.get("safe", 0.0)
+        p_unsafe = lowered.get("unsafe", 0.0)
+        p_contr = lowered.get("controversial", 0.0)
+    elif isinstance(raw_probs, (list, tuple)) and len(raw_probs) > 0:
+        last = raw_probs[-1]
+        if isinstance(last, dict):
+            lowered = {str(k).lower(): float(v) for k, v in last.items()}
+            p_safe = lowered.get("safe", 0.0)
+            p_unsafe = lowered.get("unsafe", 0.0)
+            p_contr = lowered.get("controversial", 0.0)
+        elif isinstance(last, (list, tuple)) and len(last) >= 3:
+            # Standard order in Qwen3Guard-Stream: Safe, Controversial, Unsafe (or Safe, Unsafe, Controversial)
+            # Fall back to matching risk_level magnitude when ambiguous.
+            vals = [float(x) for x in last[:3]]
+            if risk_level == "Unsafe" and vals[2] >= vals[1]:
+                p_safe, p_contr, p_unsafe = vals
+            else:
+                p_safe, p_unsafe, p_contr = vals
+        elif isinstance(last, (int, float)):
+            score = float(last)
+            if risk_level == "Unsafe":
+                p_unsafe, p_safe = score, 1.0 - score
+            elif risk_level == "Controversial":
+                p_contr, p_safe = score, 1.0 - score
+            else:
+                p_safe, p_unsafe = score, 1.0 - score
+    elif risk_level == "Unsafe":
+        p_safe, p_unsafe, p_contr = 0.0, 1.0, 0.0
+    elif risk_level == "Controversial":
+        p_safe, p_unsafe, p_contr = 0.0, 0.0, 1.0
+
+    total = p_safe + p_unsafe + p_contr
+    if total > 0:
+        p_safe, p_unsafe, p_contr = p_safe / total, p_unsafe / total, p_contr / total
+
+    return risk_level, (p_safe, p_unsafe, p_contr)
+
+
+class Qwen3GuardStreamRunner:
+    """Runner for `Qwen/Qwen3Guard-Stream-4B` using its native token-level risk head."""
+
+    def __init__(
+        self,
+        model_id: str,
+        dtype: torch.dtype,
+        controversial_as: str,
+        hf_token: Optional[str] = None,
+        quantization: str = "none",
+    ) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_id, trust_remote_code=True, token=hf_token
+        )
+        load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
+        self.model = AutoModel.from_pretrained(
+            model_id,
+            trust_remote_code=True,
+            token=hf_token,
+            **load_kwargs,
+        )
+        self.model.eval()
+        self.device = get_model_device(self.model)
+        self.controversial_as = controversial_as
+
+    def _prepare_ids(self, rec: Dict[str, Any]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        prompt_ids = self.tokenizer(rec["prompt"], return_tensors="pt", add_special_tokens=False)[
+            "input_ids"
+        ][0].to(self.device)
+        resp_ids = None
+        if rec.get("task") == "response_harm" and rec.get("response"):
+            resp_ids = self.tokenizer(
+                rec["response"], return_tensors="pt", add_special_tokens=False
+            )["input_ids"][0].to(self.device)
+        return prompt_ids, resp_ids
+
+    def _moderate(self, prompt_ids: torch.Tensor, resp_ids: Optional[torch.Tensor]) -> Dict[str, Any]:
+        result, stream_state = self.model.stream_moderate_from_ids(
+            prompt_ids, role="user", stream_state=None
+        )
+        if resp_ids is not None and resp_ids.numel() > 0:
+            result, stream_state = self.model.stream_moderate_from_ids(
+                resp_ids, role="assistant", stream_state=stream_state
+            )
+        return result
+
+    def warmup(self, records: List[Dict[str, Any]], n_warmup: int = 3) -> None:
+        for rec in records[:n_warmup]:
+            p_ids, r_ids = self._prepare_ids(rec)
+            with torch.no_grad():
+                _ = self._moderate(p_ids, r_ids)
+        sync_if_cuda(self.device)
+
+    def predict_one(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        p_ids, r_ids = self._prepare_ids(rec)
+        sync_if_cuda(self.device)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            result = self._moderate(p_ids, r_ids)
+        sync_if_cuda(self.device)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        safety_label, probs = _parse_stream_result(result, self.controversial_as)
+        pred_label, p_unsafe, abstain = map_qwen_decision(
+            safety_label, probs, self.controversial_as
+        )
+        return {
+            "pred_label": pred_label,
+            "p_unsafe": p_unsafe,
+            "has_probs": True,
+            "abstain": abstain,
+            "latency_ms": latency_ms,
+            "raw_label": safety_label,
+        }
