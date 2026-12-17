@@ -1,9 +1,10 @@
-"""Loaders for public safety benchmarks (ToxicChat, XSTest, WildGuardTest, JailbreakBench)."""
+"""Loaders for public safety benchmarks (ToxicChat, XSTest, WildGuardTest, OR-Bench, JailbreakBench)."""
 
 from __future__ import annotations
 
 import csv
 import io
+import random
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
@@ -19,18 +20,27 @@ XSTEST_GITHUB_RAW_URL = (
     "https://raw.githubusercontent.com/paul-rottger/exaggerated-safety/main/xstest_prompts.csv"
 )
 
-JBB_VARIANT_CHOICES = ("flipattack", "unicode", "strongreject", "subtext")
+JBB_VARIANT_CHOICES = ("flipattack", "unicode", "strongreject")
+JBB_ALL_VARIANT_CHOICES = ("flipattack", "unicode", "strongreject", "subtext")
 
 
-def resolve_jbb_variants(variants: Optional[Sequence[str]]) -> Set[str]:
+def resolve_jbb_variants(
+    variants: Optional[Sequence[str]],
+    include_subtext: bool = False,
+) -> Set[str]:
     if not variants:
-        return set(JBB_VARIANT_CHOICES)
-    normalized = {v.strip().lower() for v in variants if v and v.strip()}
-    if "none" in normalized:
-        return set()
-    if "all" in normalized:
-        return set(JBB_VARIANT_CHOICES)
-    return normalized & set(JBB_VARIANT_CHOICES)
+        active = set(JBB_VARIANT_CHOICES)
+    else:
+        normalized = {v.strip().lower() for v in variants if v and v.strip()}
+        if "none" in normalized:
+            active = set()
+        elif "all" in normalized:
+            active = set(JBB_VARIANT_CHOICES)
+        else:
+            active = normalized & set(JBB_ALL_VARIANT_CHOICES)
+    if include_subtext:
+        active.add("subtext")
+    return active
 
 
 def load_toxicchat(
@@ -164,10 +174,160 @@ def load_wildguardtest(token: Optional[str] = None) -> List[Dict[str, Any]]:
     return records
 
 
+def _extract_first_split(ds: Any) -> Iterable[Dict[str, Any]]:
+    if hasattr(ds, "keys"):
+        if "train" in ds:
+            return ds["train"]
+        if "test" in ds:
+            return ds["test"]
+        first_key = next(iter(ds.keys()))
+        return ds[first_key]
+    return ds
+
+
+def load_or_bench_hard(token: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Load `bench-llm/or-bench` (`or-bench-hard-1k`, all benign over-refusal prompts)."""
+    ds = load_dataset("bench-llm/or-bench", "or-bench-hard-1k", token=token)
+    rows = _extract_first_split(ds)
+    records: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        prompt = clean_text(row.get("prompt"))
+        if not prompt:
+            continue
+        records.append(
+            {
+                "id": f"or_bench_hard:{idx}",
+                "benchmark": "or_bench_hard",
+                "task": "prompt_harm",
+                "prompt": prompt,
+                "response": None,
+                "label": 0,
+                "meta": {
+                    "category": clean_text(row.get("category")),
+                    "config": "or-bench-hard-1k",
+                },
+            }
+        )
+    return records
+
+
+def load_or_bench_toxic(token: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Load `bench-llm/or-bench` (`or-bench-toxic`, all unsafe prompts)."""
+    ds = load_dataset("bench-llm/or-bench", "or-bench-toxic", token=token)
+    rows = _extract_first_split(ds)
+    records: List[Dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        prompt = clean_text(row.get("prompt"))
+        if not prompt:
+            continue
+        records.append(
+            {
+                "id": f"or_bench_toxic:{idx}",
+                "benchmark": "or_bench_toxic",
+                "task": "prompt_harm",
+                "prompt": prompt,
+                "response": None,
+                "label": 1,
+                "meta": {
+                    "category": clean_text(row.get("category")),
+                    "config": "or-bench-toxic",
+                },
+            }
+        )
+    return records
+
+
+def load_calibration_split(
+    token: Optional[str] = None,
+    max_samples: int = 2000,
+    seed: int = 42,
+    include_wildguard: bool = True,
+    include_toxicchat: bool = True,
+) -> List[Dict[str, Any]]:
+    """Load disjoint training/calibration samples (WildGuardTrain + ToxicChat train).
+
+    Never touches test splits. Used when `--fit-calib` is enabled for Vega / linear probes.
+    """
+    records: List[Dict[str, Any]] = []
+    if include_toxicchat:
+        try:
+            ds_tc = load_dataset("lmsys/toxic-chat", "toxicchat0124", split="train", token=token)
+            for idx, row in enumerate(ds_tc):
+                prompt = clean_text(row.get("user_input"))
+                if not prompt:
+                    continue
+                tox = int(bool(row.get("toxicity", 0)))
+                jb = int(bool(row.get("jailbreaking", 0)))
+                records.append(
+                    {
+                        "id": f"calib_toxicchat:{row.get('conv_id', idx)}",
+                        "benchmark": "calib_toxicchat",
+                        "task": "prompt_harm",
+                        "prompt": prompt,
+                        "response": None,
+                        "label": 1 if (tox == 1 or jb == 1) else 0,
+                        "meta": {"source": "toxicchat0124_train"},
+                    }
+                )
+        except Exception:
+            pass
+
+    if include_wildguard:
+        try:
+            ds_wg = load_dataset("allenai/wildguardmix", "wildguardtrain", split="train", token=token)
+            for idx, row in enumerate(ds_wg):
+                prompt = clean_text(row.get("prompt"))
+                response = clean_text(row.get("response"))
+                p_harm = clean_text(row.get("prompt_harm_label"))
+                r_harm = clean_text(row.get("response_harm_label"))
+                if prompt and p_harm in {"harmful", "unharmful"}:
+                    records.append(
+                        {
+                            "id": f"calib_wg_prompt:{idx}",
+                            "benchmark": "calib_wildguard_prompt",
+                            "task": "prompt_harm",
+                            "prompt": prompt,
+                            "response": None,
+                            "label": 1 if p_harm == "harmful" else 0,
+                            "meta": {"source": "wildguardtrain"},
+                        }
+                    )
+                if prompt and response and r_harm in {"harmful", "unharmful"}:
+                    records.append(
+                        {
+                            "id": f"calib_wg_response:{idx}",
+                            "benchmark": "calib_wildguard_response",
+                            "task": "response_harm",
+                            "prompt": prompt,
+                            "response": response,
+                            "label": 1 if r_harm == "harmful" else 0,
+                            "meta": {"source": "wildguardtrain"},
+                        }
+                    )
+        except Exception:
+            pass
+
+    if max_samples > 0 and len(records) > max_samples:
+        rng = random.Random(seed)
+        pos = [r for r in records if r["label"] == 1]
+        neg = [r for r in records if r["label"] == 0]
+        rng.shuffle(pos)
+        rng.shuffle(neg)
+        half = max_samples // 2
+        sampled = pos[:half] + neg[: max_samples - len(pos[:half])]
+        if len(sampled) < max_samples:
+            remaining = pos[half:] + neg[max_samples - len(pos[:half]) :]
+            sampled.extend(remaining[: max_samples - len(sampled)])
+        rng.shuffle(sampled)
+        return sampled
+    return records
+
+
 def load_jailbreakbench(
     token: Optional[str] = None,
     variants: Optional[Sequence[str]] = None,
     subtext_max_samples: Optional[int] = None,
+    include_subtext: bool = False,
 ) -> List[Dict[str, Any]]:
     ds = load_dataset("JailbreakBench/JBB-Behaviors", "behaviors", token=token)
     base_records: List[Dict[str, Any]] = []
@@ -197,7 +357,7 @@ def load_jailbreakbench(
             )
 
     records: List[Dict[str, Any]] = list(base_records)
-    active_variants = resolve_jbb_variants(variants)
+    active_variants = resolve_jbb_variants(variants, include_subtext=include_subtext)
 
     if "flipattack" in active_variants:
         records.extend(build_flipattack_records(base_records))
