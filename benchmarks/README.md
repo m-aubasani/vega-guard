@@ -67,6 +67,8 @@ Aggregates the 5 benchmarks:
 
 ## 3. Phased Execution & Partial Table Reporting
 
+By default, `bench_autoregressive_guards.py` evaluates **prompt harmfulness only** (`--tasks prompt_harm`). Pass `--tasks response_harm` or `--tasks prompt_harm response_harm` (or `--tasks all`) to evaluate response harmfulness.
+
 Run **Phase 1** (fast <1B models) first and inspect partial tables immediately:
 ```bash
 python benchmarks/bench_autoregressive_guards.py \

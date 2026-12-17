@@ -114,6 +114,13 @@ def main() -> None:
         help="Only build JailbreakBench and its enabled variations (skip ToxicChat, XSTest, WildGuardTest, OR-Bench).",
     )
     parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=["prompt_harm", "response_harm", "all"],
+        default=["all"],
+        help="Optional task filter when writing JSONL (default: all -> includes both prompt_harm and response_harm).",
+    )
+    parser.add_argument(
         "--subtext-max-samples",
         type=int,
         default=None,
@@ -159,6 +166,10 @@ def main() -> None:
                 f"Failed to load {name}. If gated on Hugging Face, pass --hf-token or set HF_TOKEN "
                 f"after accepting dataset terms. Original error: {exc}"
             ) from exc
+
+    if "all" not in args.tasks:
+        allowed_tasks = set(args.tasks)
+        all_records = [r for r in all_records if r.get("task", "prompt_harm") in allowed_tasks]
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8") as f:

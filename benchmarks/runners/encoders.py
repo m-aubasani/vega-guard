@@ -42,7 +42,7 @@ class SequenceClassifierGuardRunner:
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
         self.model = AutoModelForSequenceClassification.from_pretrained(
             model_id,
-            torch_dtype=dtype,
+            dtype=dtype,
             token=hf_token,
         )
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

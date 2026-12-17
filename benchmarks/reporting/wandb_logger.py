@@ -15,6 +15,7 @@ def init_wandb_run(args: Any, extra_config: Dict[str, Any]) -> Any:
     config = {
         "models": args.models,
         "benchmarks": args.benchmarks or "all",
+        "tasks": getattr(args, "tasks", ["prompt_harm"]),
         "controversial_as": args.controversial_as,
         "dtype": args.dtype,
         "quantization": getattr(args, "quantization", "auto"),

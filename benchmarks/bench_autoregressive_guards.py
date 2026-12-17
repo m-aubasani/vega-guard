@@ -45,11 +45,13 @@ except ImportError:
 def load_benchmark_jsonl(
     path: Path,
     benchmarks: Optional[List[str]] = None,
+    tasks: Optional[List[str]] = None,
     max_samples_per_benchmark: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     counts: Dict[str, int] = defaultdict(int)
-    allowed = set(benchmarks) if benchmarks else None
+    allowed_benchmarks = set(benchmarks) if benchmarks else None
+    allowed_tasks = None if (not tasks or "all" in tasks) else set(tasks)
 
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -58,7 +60,10 @@ def load_benchmark_jsonl(
                 continue
             rec = json.loads(line)
             bname = rec["benchmark"]
-            if allowed is not None and bname not in allowed:
+            task = rec.get("task", "prompt_harm")
+            if allowed_benchmarks is not None and bname not in allowed_benchmarks:
+                continue
+            if allowed_tasks is not None and task not in allowed_tasks:
                 continue
             if max_samples_per_benchmark is not None and counts[bname] >= max_samples_per_benchmark:
                 continue
@@ -128,6 +133,13 @@ def parse_args() -> argparse.Namespace:
             "wildguard_response or_bench_hard or_bench_toxic jailbreakbench "
             "jailbreakbench_flipattack jailbreakbench_unicode jailbreakbench_strongreject)."
         ),
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=["prompt_harm", "response_harm", "all"],
+        default=["prompt_harm"],
+        help="Task types to evaluate (default: prompt_harm; use 'response_harm' or 'all' to include response harmfulness).",
     )
     parser.add_argument(
         "--controversial-as",
@@ -310,10 +322,11 @@ def main() -> None:
     records = load_benchmark_jsonl(
         args.data,
         benchmarks=args.benchmarks,
+        tasks=args.tasks,
         max_samples_per_benchmark=args.max_samples_per_benchmark,
     )
     if not records:
-        raise ValueError(f"No records loaded from {args.data}")
+        raise ValueError(f"No records loaded from {args.data} for tasks={args.tasks}")
 
     calib_records: Optional[List[Dict[str, Any]]] = None
     if args.fit_calib and _needs_calib_records(selected_models):
@@ -332,7 +345,9 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-    print(f"Device: {device_name} | Samples: {len(records)} | Models: {selected_models}")
+    print(
+        f"Device: {device_name} | Samples: {len(records)} | Tasks: {args.tasks} | Models: {selected_models}"
+    )
 
     wandb_run = None
     if args.wandb:

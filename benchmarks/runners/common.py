@@ -59,7 +59,7 @@ def resolve_quantization_kwargs(
 
         kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     else:
-        kwargs["torch_dtype"] = dtype
+        kwargs["dtype"] = dtype
     return kwargs
 
 
