@@ -123,7 +123,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include-optional",
         action="store_true",
-        help="Include optional models (e.g. nemotron_8b, linear_probe_qwen3guard_06b, vega_nemotron_8b) when expanding --phase.",
+        help="Include optional models (nemotron_8b, linear_probe_qwen3guard_06b, siren_qwen3guard_4b, vega_nemotron_8b) when expanding --phase.",
     )
     parser.add_argument(
         "--benchmarks",

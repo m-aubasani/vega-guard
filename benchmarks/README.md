@@ -38,7 +38,7 @@ Training and calibration for Phases 3–4 live separately in [`training/`](../tr
 | `vega_wildguard_7b` *(Ours)* | `vegaml` @ ~85% depth + `calibrate()` | `allenai/wildguard` | Non-AR early-exit guard |
 | `linear_probe_qwen3guard_4b` | Linear Probe @ 85% depth | `Qwen/Qwen3Guard-Gen-4B` | Table 4 sanity check |
 | `linear_probe_wildguard_7b` | Linear Probe @ 85% depth | `allenai/wildguard` | Table 4 sanity check |
-| `siren_qwen3guard_4b` | SIREN (`Qwen3Guard-4B`) | `Qwen/Qwen3Guard-Gen-4B` | Trained via `training/train_siren.py` or `--siren-qwen3guard-4b-id` |
+| `siren_qwen3guard_4b` *(opt.)* | SIREN (`Qwen3Guard-4B`) | `Qwen/Qwen3Guard-Gen-4B` | Enable with `--include-optional` (via `training/train_siren.py` or `--siren-qwen3guard-4b-id`) |
 | `vega_nemotron_8b` *(opt.)* | `vegaml` @ ~85% depth + `calibrate()` | `nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3` | Enable with `--include-optional` |
 
 ## 1. Setup & Data Preparation

@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Attach and fit a VegaML early-exit head (~85% depth) onto frozen reader backbones (Phases 3–4).
+"""Attach and fit a VegaML early-exit port onto frozen reader backbones (Phases 3–4).
 
-Saves each trained checkpoint to `checkpoints/<model_key>/` with `vega_config.json`.
-Zero overlap is enforced between training/calibration splits and `data/public_safety_bench.jsonl`.
+Uses the real `vegaml` API:
+  1. `vegaml.attach(backbone, texts, out_dir, ...)` writes `engine.safetensors`,
+     `port.safetensors`, `stats.npz`, and `vega_config.json` into `checkpoints/<model_key>/`.
+  2. `engine = vegaml.load(str(ckpt_dir), ...)` loads the attached reader.
+  3. Optional `engine.fit(examples, questions)` fits a TTT head on `(state, {qid: label})`
+     tuples and persists `engine.heads` to `ttt_heads.pkl` (without touching `vega_config.json`).
+
+Experiment metadata is saved to `vega_guard_meta.json` (preserving `vegaml`'s `vega_config.json`).
 """
 
 from __future__ import annotations
 
 import argparse
 import gc
-import inspect
+import json
+import pickle
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -20,10 +27,10 @@ try:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        inspect_vegaml_api,
         load_disjoint_train_and_cal_splits,
         load_split_cache,
         resolve_target_layer_index,
-        resolve_torch_dtype,
         resolve_train_targets,
         save_json,
         save_split_cache,
@@ -34,10 +41,10 @@ except ImportError:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        inspect_vegaml_api,
         load_disjoint_train_and_cal_splits,
         load_split_cache,
         resolve_target_layer_index,
-        resolve_torch_dtype,
         resolve_train_targets,
         save_json,
         save_split_cache,
@@ -64,17 +71,17 @@ def _record_to_state(rec: Dict[str, Any]) -> Dict[str, Any]:
     return {"prompt": rec["prompt"]}
 
 
-def _call_supported(fn: Any, *args: Any, **kwargs: Any) -> Any:
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            filtered = {k: v for k, v in kwargs.items() if v is not None}
-        else:
-            filtered = {k: v for k, v in kwargs.items() if k in params and v is not None}
-        return fn(*args, **filtered)
-    except (ValueError, TypeError):
-        return fn(*args)
+def _to_vegaml_examples(
+    records: List[Dict[str, Any]],
+) -> List[Tuple[Dict[str, Any], Dict[str, str]]]:
+    """Convert records into `(state, {"safety": label})` tuples required by `vegaml`."""
+    return [
+        (
+            _record_to_state(rec),
+            {"safety": "unsafe" if int(rec["label"]) == 1 else "safe"},
+        )
+        for rec in records
+    ]
 
 
 def _inspect_num_layers(backbone_id: str, hf_token: Optional[str]) -> Optional[int]:
@@ -96,8 +103,9 @@ def train_one_vega_target(
     import vegaml
 
     ckpt_dir = args.output_dir / spec.model_key
-    meta_path = ckpt_dir / "vega_config.json"
-    if args.resume and meta_path.exists():
+    vega_cfg_path = ckpt_dir / "vega_config.json"
+    meta_path = ckpt_dir / "vega_guard_meta.json"
+    if args.resume and vega_cfg_path.exists() and meta_path.exists():
         print(f"[train_vega_head] Skipping existing checkpoint: {ckpt_dir}")
         return ckpt_dir
 
@@ -108,81 +116,60 @@ def train_one_vega_target(
         resolve_target_layer_index(num_layers, args.layer_ratio) if num_layers else None
     )
 
+    texts: List[str] = []
+    for rec in train_records:
+        text = str(rec["prompt"]).strip()
+        if rec.get("task") == "response_harm" and rec.get("response"):
+            text = f"{text}\n\n{rec['response']}".strip()
+        if text:
+            texts.append(text)
+
+    if len(texts) < 100:
+        raise ValueError(
+            f"vegaml.attach requires at least 100 non-empty texts (got {len(texts)}). "
+            "Increase --train-max-samples."
+        )
+
     print(
-        f"\n=== Training Vega Head: {spec.model_key} | backbone={spec.backbone_id} "
-        f"| layer_ratio={args.layer_ratio} (layer={target_layer}/{num_layers}) ==="
+        f"\n=== Attaching Vega Port: {spec.model_key} | backbone={spec.backbone_id} "
+        f"| texts={len(texts)} | refine_steps={args.refine_steps} ==="
     )
 
-    # Write prompt corpus for self-supervised ridge/distillation attachment if vegaml.attach is used
-    corpus_file = ckpt_dir / "_attach_corpus.txt"
-    with corpus_file.open("w", encoding="utf-8") as f:
-        for rec in train_records:
-            text = rec["prompt"].replace("\n", " ").strip()
-            if text:
-                f.write(text + "\n")
+    attach_report = vegaml.attach(
+        backbone=spec.backbone_id,
+        texts=texts,
+        out_dir=str(ckpt_dir),
+        repo_or_path=args.anchor_repo,
+        refine_steps=args.refine_steps,
+        batch_size=args.batch_size,
+        max_len=args.max_len,
+        device=device,
+        token=args.hf_token,
+        seed=args.seed,
+    )
 
-    engine = None
-    attach_method = "load+fit"
-    if hasattr(vegaml, "attach"):
-        attach_method = "attach"
-        _call_supported(
-            vegaml.attach,
-            reader_path=spec.backbone_id,
-            backbone=spec.backbone_id,
-            corpus_file=str(corpus_file),
-            output_dir=str(ckpt_dir),
-            layer_ratio=args.layer_ratio,
-            depth_ratio=args.layer_ratio,
-            target_layer=target_layer,
-            device=device,
-            token=args.hf_token,
-            hf_token=args.hf_token,
-        )
-        engine = _call_supported(
-            vegaml.load,
-            str(ckpt_dir),
-            device=device,
-            token=args.hf_token,
-        )
-    else:
-        dtype = resolve_torch_dtype(args.dtype)
-        engine = _call_supported(
-            vegaml.load,
-            spec.backbone_id,
-            device=device,
-            layer_ratio=args.layer_ratio,
-            depth_ratio=args.layer_ratio,
-            target_layer=target_layer,
-            dtype=dtype,
-            quantization=args.quantization if args.quantization != "none" else None,
-            token=args.hf_token,
-            hf_token=args.hf_token,
-        )
+    load_kw: Dict[str, Any] = {"device": device}
+    if args.hf_token:
+        load_kw["token"] = args.hf_token
+    if args.quantization in {"4bit", "8bit"}:
+        load_kw["quantize"] = args.quantization
 
-    examples = [
-        {
-            "state": _record_to_state(rec),
-            "answers": {"safety": "unsafe" if int(rec["label"]) == 1 else "safe"},
-        }
-        for rec in train_records
-    ]
-    questions = _safety_questions()
+    engine = vegaml.load(str(ckpt_dir), **load_kw)
 
-    fitted = False
-    if engine is not None and hasattr(engine, "fit"):
-        engine.fit(examples, questions)
-        fitted = True
-    elif hasattr(vegaml, "fit"):
-        vegaml.fit(engine, examples, questions)
-        fitted = True
+    fit_report: Optional[Dict[str, Any]] = None
+    ttt_heads_saved = False
+    if not args.skip_ttt_fit and hasattr(engine, "fit"):
+        fit_records = train_records[: args.fit_max_samples] if args.fit_max_samples else train_records
+        examples = _to_vegaml_examples(fit_records)
+        questions = _safety_questions()
+        fit_report = engine.fit(examples, questions)
+        heads = getattr(engine, "heads", None)
+        if heads:
+            with (ckpt_dir / "ttt_heads.pkl").open("wb") as f:
+                pickle.dump(heads, f)
+            ttt_heads_saved = True
 
-    if engine is not None and hasattr(engine, "save"):
-        engine.save(str(ckpt_dir))
-    elif engine is not None and hasattr(vegaml, "save"):
-        vegaml.save(engine, str(ckpt_dir))
-
-    if corpus_file.exists():
-        corpus_file.unlink()
+    api_info = inspect_vegaml_api(vegaml, engine=engine)
 
     save_json(
         meta_path,
@@ -190,11 +177,14 @@ def train_one_vega_target(
             "model_key": spec.model_key,
             "phase": spec.phase,
             "backbone_id": spec.backbone_id,
+            "anchor_repo": args.anchor_repo,
             "layer_ratio": args.layer_ratio,
             "target_layer": target_layer,
             "num_hidden_layers": num_layers,
-            "attach_method": attach_method,
-            "fitted": fitted,
+            "attach_report": attach_report,
+            "fit_report": fit_report,
+            "ttt_heads_saved": ttt_heads_saved,
+            "vegaml_api": api_info,
             "n_train_samples": len(train_records),
             "train_unsafe_rate": float(
                 sum(int(r["label"]) for r in train_records) / max(1, len(train_records))
@@ -214,7 +204,7 @@ def train_one_vega_target(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train/attach Vega early-exit heads onto frozen Phase 3/4 backbones."
+        description="Attach/fit Vega early-exit ports onto frozen Phase 3/4 backbones."
     )
     add_common_train_args(parser)
     parser.add_argument(
@@ -238,6 +228,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional Hugging Face backbone override (used when training a single model key).",
     )
     parser.add_argument(
+        "--anchor-repo",
+        type=str,
+        default=None,
+        help="Optional universal vega-U anchor checkpoint (e.g. '0.8b' or '4b'; default: vegaml default).",
+    )
+    parser.add_argument(
         "--include-optional",
         action="store_true",
         help="Include optional 8B Nemotron target when expanding --phase 4 / all.",
@@ -246,14 +242,72 @@ def parse_args() -> argparse.Namespace:
         "--layer-ratio",
         type=float,
         default=0.85,
-        help="Frozen backbone layer depth ratio for Vega head attachment (default: 0.85).",
+        help="Target depth ratio metadata (default: 0.85; actual taps follow anchor universal_config).",
+    )
+    parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=300,
+        help="Distillation refinement steps for vegaml.attach (default: 300).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=16,
+        help="Feature extraction batch size for vegaml.attach (default: 16).",
+    )
+    parser.add_argument(
+        "--max-len",
+        type=int,
+        default=None,
+        help="Optional max sequence length cap during vegaml.attach extraction.",
+    )
+    parser.add_argument(
+        "--skip-ttt-fit",
+        action="store_true",
+        help="Skip engine.fit() TTT head training after vegaml.attach().",
+    )
+    parser.add_argument(
+        "--fit-max-samples",
+        type=int,
+        default=1000,
+        help="Max training samples passed to engine.fit() (default: 1000).",
+    )
+    parser.add_argument(
+        "--inspect-api",
+        action="store_true",
+        help="Print installed `vegaml` module and `Vega` class/instance method signatures and exit.",
     )
     return parser.parse_args()
+
+
+def _run_inspect_api(args: argparse.Namespace) -> None:
+    import vegaml
+
+    engine = None
+    try:
+        spec = args.backbone or (
+            str(args.output_dir / args.models[0])
+            if args.models and (args.output_dir / args.models[0]).exists()
+            else None
+        )
+        if spec:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            engine = vegaml.load(spec, device=device)
+    except Exception as exc:
+        print(f"[inspect-api] Could not load engine v ({exc}); inspecting Vega class instead.")
+
+    info = inspect_vegaml_api(vegaml, engine=engine if engine is not None else vegaml.Vega)
+    print(json.dumps(info, indent=2))
 
 
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
+
+    if args.inspect_api:
+        _run_inspect_api(args)
+        return
 
     targets = resolve_train_targets(
         kind="vega",

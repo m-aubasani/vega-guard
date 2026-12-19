@@ -7,6 +7,17 @@ All model head fitting, probe training, and post-hoc calibration live here in `t
 
 The calibration split is stratified to a realistic **1.79% unsafe base rate** (`--cal-unsafe-rate 0.0179`) by default and cached at `checkpoints/_splits/` so head training and calibration share consistent disjoint splits.
 
+## Quick Verification on Colab (1-Batch Smoke Test)
+
+Inspect both module-level `vegaml.*` and instance-level `v.*` (`fit`, `calibrate`, `save`, `decide`) signatures, then run a tiny 1-batch check on `vega_u_06b` before full Phase 3–4 runs:
+
+```bash
+python -m training.train_vega_head --inspect-api
+python -m training.train_vega_head --models vega_u_06b --train-max-samples 120 --cal-max-samples 40 --refine-steps 10 --output-dir checkpoints_smoke
+python -m training.calibrate_vega --models vega_u_06b --train-max-samples 120 --cal-max-samples 40 --output-dir checkpoints_smoke
+python benchmarks/bench_autoregressive_guards.py --models vega_u_06b --checkpoint-dir checkpoints_smoke --max-samples-per-benchmark 5 --n-bootstrap 20 --no-plots
+```
+
 ## Phase 3 (0.6B Readers)
 
 ```bash
@@ -33,7 +44,7 @@ python -m training.calibrate_vega --phase 4 --cal-unsafe-rate 0.0179 --output-di
 python -m training.train_linear_probe --phase 4 --layer-ratio 0.85 --output-dir checkpoints --resume
 
 # 4. Optional: Train SIREN on Qwen3Guard-4B (or Qwen3-4B)
-python -m training.train_siren --phase 4 --output-dir checkpoints --resume
+python -m training.train_siren --phase 4 --include-optional --output-dir checkpoints --resume
 ```
 
 Single-backbone override example:

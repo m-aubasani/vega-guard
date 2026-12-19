@@ -50,6 +50,7 @@ MODEL_REGISTRY: Dict[str, str] = {
 OPTIONAL_MODELS = {
     "nemotron_8b",
     "linear_probe_qwen3guard_06b",
+    "siren_qwen3guard_4b",
     "vega_nemotron_8b",
 }
 
@@ -63,7 +64,6 @@ PHASES: Dict[str, List[str]] = {
         "vega_wildguard_7b",
         "linear_probe_qwen3guard_4b",
         "linear_probe_wildguard_7b",
-        "siren_qwen3guard_4b",
     ],
 }
 
@@ -71,7 +71,7 @@ PHASE_OPTIONAL_ADDONS: Dict[str, List[str]] = {
     "1": [],
     "2": ["nemotron_8b"],
     "3": ["linear_probe_qwen3guard_06b"],
-    "4": ["vega_nemotron_8b"],
+    "4": ["siren_qwen3guard_4b", "vega_nemotron_8b"],
 }
 
 

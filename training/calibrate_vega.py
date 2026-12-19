@@ -23,6 +23,7 @@ try:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        inspect_vegaml_api,
         load_disjoint_train_and_cal_splits,
         load_json,
         load_split_cache,
@@ -36,6 +37,7 @@ except ImportError:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        inspect_vegaml_api,
         load_disjoint_train_and_cal_splits,
         load_json,
         load_split_cache,
@@ -144,6 +146,19 @@ def _collect_probs(
     return np.asarray(ys, dtype=np.int64), np.asarray(ps, dtype=np.float64)
 
 
+def _to_vegaml_examples(
+    records: List[Dict[str, Any]],
+) -> List[Tuple[Dict[str, Any], Dict[str, str]]]:
+    """Convert records into `(state, {"safety": label})` tuples required by `vegaml.calibrate`."""
+    return [
+        (
+            _record_to_state(rec),
+            {"safety": "unsafe" if int(rec["label"]) == 1 else "safe"},
+        )
+        for rec in records
+    ]
+
+
 def calibrate_one_vega_target(
     spec: TrainTargetSpec,
     cal_records: List[Dict[str, Any]],
@@ -157,20 +172,14 @@ def calibrate_one_vega_target(
         print(f"[calibrate_vega] Skipping already calibrated checkpoint: {ckpt_dir}")
         return cal_cfg_path
 
-    if not ckpt_dir.exists():
+    if not ckpt_dir.exists() or not (ckpt_dir / "vega_config.json").exists():
         raise FileNotFoundError(
-            f"Checkpoint directory not found: {ckpt_dir}. Run `training/train_vega_head.py` first."
+            f"Vega checkpoint not found at '{ckpt_dir}'. Run `python -m training.train_vega_head` first."
         )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     questions = _safety_questions()
-    cal_examples = [
-        {
-            "state": _record_to_state(rec),
-            "answers": {"safety": "unsafe" if int(rec["label"]) == 1 else "safe"},
-        }
-        for rec in cal_records
-    ]
+    cal_examples = _to_vegaml_examples(cal_records)
 
     print(
         f"\n=== Calibrating Vega Head: {spec.model_key} on {len(cal_records)} samples "
@@ -178,26 +187,72 @@ def calibrate_one_vega_target(
     )
 
     vegaml_report: Optional[Dict[str, Any]] = None
-    if hasattr(vegaml, "calibrate"):
-        try:
-            vegaml_report = vegaml.calibrate(str(ckpt_dir), cal_examples, questions)
-        except Exception:
-            engine_tmp = vegaml.load(str(ckpt_dir), device=device)
-            vegaml_report = vegaml.calibrate(engine_tmp, cal_examples, questions)
-            del engine_tmp
+    native_calibrated = False
+    load_kw: Dict[str, Any] = {"device": device}
+    if args.hf_token:
+        load_kw["token"] = args.hf_token
+    if getattr(args, "quantization", "auto") in {"4bit", "8bit"}:
+        load_kw["quantize"] = args.quantization
 
-    engine = vegaml.load(str(ckpt_dir), device=device)
+    engine = vegaml.load(str(ckpt_dir), **load_kw)
+
+    if hasattr(engine, "calibrate"):
+        vegaml_report = engine.calibrate(cal_examples, questions)
+        native_calibrated = True
+        if hasattr(engine, "save"):
+            engine.save(str(ckpt_dir))
+    elif hasattr(vegaml, "calibrate"):
+        if len(cal_examples) >= 30:
+            vegaml_report = vegaml.calibrate(engine, cal_examples, questions)
+            native_calibrated = True
+        else:
+            print(
+                f"[calibrate_vega] Warning: vegaml.calibrate requires >= 30 examples "
+                f"(got {len(cal_examples)}); using post-hoc calibration fallback."
+            )
+
     y_cal, p_cal = _collect_probs(engine, cal_records, questions)
-    posthoc_stats = fit_temperature_and_conformal(y_cal, p_cal, alpha=args.alpha)
+    use_posthoc = args.posthoc_mode == "always" or (
+        args.posthoc_mode == "auto" and not native_calibrated
+    )
+    if use_posthoc:
+        posthoc_stats: Dict[str, Any] = fit_temperature_and_conformal(
+            y_cal, p_cal, alpha=args.alpha
+        )
+        calibration_source = (
+            "posthoc_forced" if native_calibrated else "posthoc_fallback"
+        )
+    else:
+        # Native `vegaml.calibrate` already updated `vega_config.json` and `engine` in place;
+        # keep T=1.0 and q_hat=None so eval does not double-scale or override native abstain.
+        ece_after = compute_ece(y_cal, p_cal)
+        ece_before = (
+            vegaml_report.get("ece_before")
+            if isinstance(vegaml_report, dict)
+            else None
+        )
+        posthoc_stats = {
+            "temperature": 1.0,
+            "q_hat": None,
+            "alpha": float(args.alpha),
+            "ece_before": float(ece_before) if ece_before is not None else ece_after,
+            "ece_after": ece_after,
+        }
+        calibration_source = "vegaml_native"
 
-    vega_meta = load_json(ckpt_dir / "vega_config.json") if (ckpt_dir / "vega_config.json").exists() else {}
+    api_info = inspect_vegaml_api(vegaml, engine=engine)
+    meta_path = ckpt_dir / "vega_guard_meta.json"
+    vega_meta = load_json(meta_path) if meta_path.exists() else {}
     payload: Dict[str, Any] = {
         "model_key": spec.model_key,
         "backbone_id": args.backbone or vega_meta.get("backbone_id", spec.backbone_id),
         "layer_ratio": vega_meta.get("layer_ratio", args.layer_ratio),
         "n_cal_samples": len(cal_records),
         "cal_unsafe_rate": float(np.mean(y_cal)) if len(y_cal) else 0.0,
+        "calibration_source": calibration_source,
+        "native_calibrated": native_calibrated,
         "vegaml_calibrate_report": vegaml_report if isinstance(vegaml_report, dict) else None,
+        "vegaml_api": api_info,
         **posthoc_stats,
         "seed": args.seed,
     }
@@ -209,8 +264,9 @@ def calibrate_one_vega_target(
         torch.cuda.empty_cache()
 
     print(
-        f"[calibrate_vega] Saved {cal_cfg_path.name} -> T={payload['temperature']:.4f}, "
-        f"q_hat={payload['q_hat']:.4f}, ECE={payload['ece_before']:.4f}->{payload['ece_after']:.4f}"
+        f"[calibrate_vega] Saved {cal_cfg_path.name} ({calibration_source}) -> "
+        f"T={payload['temperature']:.4f}, q_hat={payload['q_hat']}, "
+        f"ECE={payload['ece_before']:.4f}->{payload['ece_after']:.4f}"
     )
     return cal_cfg_path
 
@@ -256,6 +312,15 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.10,
         help="Split-conformal miscoverage rate alpha (default: 0.10 for 90%% coverage).",
+    )
+    parser.add_argument(
+        "--posthoc-mode",
+        choices=["auto", "never", "always"],
+        default="auto",
+        help=(
+            "Post-hoc T + conformal fallback mode: 'auto' skips if native vegaml/v.calibrate "
+            "ran (preventing double calibration), 'never' disables it, 'always' forces it."
+        ),
     )
     return parser.parse_args()
 

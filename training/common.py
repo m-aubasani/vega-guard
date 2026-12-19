@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import random
@@ -54,7 +55,7 @@ TRAIN_TARGETS: Dict[str, TrainTargetSpec] = {
         "siren_qwen3_4b", "4", "Qwen/Qwen3-4B", "siren", optional=True
     ),
     "siren_qwen3guard_4b": TrainTargetSpec(
-        "siren_qwen3guard_4b", "4", "Qwen/Qwen3Guard-Gen-4B", "siren"
+        "siren_qwen3guard_4b", "4", "Qwen/Qwen3Guard-Gen-4B", "siren", optional=True
     ),
     "vega_nemotron_8b": TrainTargetSpec(
         "vega_nemotron_8b",
@@ -315,6 +316,30 @@ def save_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def load_json(path: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def inspect_vegaml_api(vegaml_mod: Any, engine: Any = None) -> Dict[str, Dict[str, str]]:
+    """Inspect signatures of module-level `vegaml.*` and instance-level `v.*` methods."""
+    methods = ("attach", "load", "fit", "calibrate", "save", "decide")
+    info: Dict[str, Dict[str, str]] = {"module": {}, "instance": {}}
+
+    for name in methods:
+        fn = getattr(vegaml_mod, name, None)
+        if callable(fn):
+            try:
+                info["module"][f"vegaml.{name}"] = str(inspect.signature(fn))
+            except (ValueError, TypeError):
+                info["module"][f"vegaml.{name}"] = "(signature unavailable)"
+
+    if engine is not None:
+        for name in methods:
+            fn = getattr(engine, name, None)
+            if callable(fn):
+                try:
+                    info["instance"][f"v.{name}"] = str(inspect.signature(fn))
+                except (ValueError, TypeError):
+                    info["instance"][f"v.{name}"] = "(signature unavailable)"
+    return info
 
 
 def save_split_cache(
