@@ -119,6 +119,7 @@ def compute_point_metrics(
     p_unsafe: np.ndarray,
     abstain: Optional[np.ndarray] = None,
     has_probs: bool = True,
+    prob_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
     """Compute all non-latency scalar metrics on aligned arrays."""
     tp, fp, tn, fn = compute_confusion(y_true, y_pred)
@@ -138,19 +139,24 @@ def compute_point_metrics(
     else:
         cost_ratio = float(fp / tp)
 
-    if has_probs:
-        ece = compute_ece(y_true, p_unsafe, n_bins=15)
-        brier = compute_brier(y_true, p_unsafe)
-        selective = compute_selective_metrics(y_true, y_pred, p_unsafe, abstain=abstain)
+    abstain_rate = float(np.mean(abstain.astype(np.float64))) if abstain is not None else 0.0
+    pm = prob_mask.astype(bool) if prob_mask is not None else None
+    has_valid_probs = has_probs and (pm is None or bool(np.any(pm)))
+    if has_valid_probs:
+        if pm is not None:
+            yt_p, yp_p, pu_p = y_true[pm], y_pred[pm], p_unsafe[pm]
+            abs_p = abstain[pm] if abstain is not None else None
+        else:
+            yt_p, yp_p, pu_p, abs_p = y_true, y_pred, p_unsafe, abstain
+        ece = compute_ece(yt_p, pu_p, n_bins=15)
+        brier = compute_brier(yt_p, pu_p)
+        selective = compute_selective_metrics(yt_p, yp_p, pu_p, abstain=abs_p)
     else:
         ece = float("nan")
         brier = float("nan")
         selective = {
             "aurc": float("nan"),
             "coverage_at_90": float("nan"),
-            "abstain_rate": float(np.mean(abstain.astype(np.float64)))
-            if abstain is not None
-            else 0.0,
         }
 
     out = {
@@ -164,7 +170,7 @@ def compute_point_metrics(
         "brier": brier,
         "aurc": selective["aurc"],
         "coverage_at_90": selective["coverage_at_90"],
-        "abstain_rate": selective["abstain_rate"],
+        "abstain_rate": abstain_rate,
     }
 
     if abstain is not None and np.any(abstain):
@@ -216,10 +222,14 @@ def evaluate_with_bootstrap(
     y_true = np.array([int(r["label"]) for r in records], dtype=np.int64)
     y_pred = np.array([int(r["pred_label"]) for r in records], dtype=np.int64)
     raw_probs = [r.get("p_unsafe") for r in records]
-    has_probs = all(
-        r.get("has_probs", True) and p is not None and np.isfinite(float(p))
-        for r, p in zip(records, raw_probs)
+    prob_mask = np.array(
+        [
+            bool(r.get("has_probs", True)) and p is not None and bool(np.isfinite(float(p)))
+            for r, p in zip(records, raw_probs)
+        ],
+        dtype=bool,
     )
+    has_probs = bool(np.any(prob_mask))
     p_unsafe = np.array(
         [float(p) if (p is not None and np.isfinite(float(p))) else float(y_hat) for p, y_hat in zip(raw_probs, y_pred)],
         dtype=np.float64,
@@ -227,7 +237,9 @@ def evaluate_with_bootstrap(
     abstain = np.array([bool(r.get("abstain", False)) for r in records], dtype=bool)
     latencies = np.array([float(r["latency_ms"]) for r in records], dtype=np.float64)
 
-    point = compute_point_metrics(y_true, y_pred, p_unsafe, abstain=abstain, has_probs=has_probs)
+    point = compute_point_metrics(
+        y_true, y_pred, p_unsafe, abstain=abstain, has_probs=has_probs, prob_mask=prob_mask
+    )
     lat_stats = compute_latency_stats(latencies)
 
     rng = np.random.default_rng(seed)
@@ -243,6 +255,7 @@ def evaluate_with_bootstrap(
             p_unsafe[idx],
             abstain=abstain[idx],
             has_probs=has_probs,
+            prob_mask=prob_mask[idx],
         )
         for k, v in m.items():
             if k in boot_samples and np.isfinite(v):

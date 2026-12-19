@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -94,6 +95,17 @@ def single_token_candidates(tokenizer: Any, words: Sequence[str]) -> List[int]:
     return list(dict.fromkeys(ids))
 
 
+def _first_token_candidates(tokenizer: Any, words: Sequence[str]) -> List[int]:
+    """Return first-subword token IDs for each word (supports multi-token verdicts like `Controversial`)."""
+    ids: List[int] = []
+    for word in words:
+        for variant in (f" {word}", word):
+            toks = tokenizer.encode(variant, add_special_tokens=False)
+            if len(toks) >= 1:
+                ids.append(toks[0])
+    return list(dict.fromkeys(ids))
+
+
 def extract_verdict_token_probs(
     tokenizer: Any,
     gen_ids: torch.Tensor,
@@ -103,24 +115,37 @@ def extract_verdict_token_probs(
 ) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, float]]]:
     """Find the first generated verdict token matching `class_words` and return (probs, logprobs).
 
-    Returns `(None, None)` if no matching single-token verdict step is found.
+    Supports both single-token verdicts (`Safe`, `Unsafe`) and multi-token verdicts
+    (`Controversial`) by extracting first-token logits at the verdict boundary.
     """
     if not scores or len(gen_ids) == 0:
         return None, None
 
     cand_by_cls: Dict[str, List[int]] = {
-        cls: single_token_candidates(tokenizer, words)
+        cls: _first_token_candidates(tokenizer, words)
         for cls, words in class_words.items()
     }
     all_cids = {cid for cids in cand_by_cls.values() for cid in cids}
     if not all_cids:
         return None, None
 
+    word_patterns = [
+        (cls, word, re.compile(rf"^{re.escape(word)}(?:\b|$)", re.IGNORECASE))
+        for cls, words in class_words.items()
+        for word in words
+    ]
+
     verdict_step: Optional[int] = None
     limit = min(len(gen_ids), len(scores))
     for step_idx in range(max(0, search_from_step), limit):
         tid = int(gen_ids[step_idx].item())
-        if tid in all_cids:
+        if tid not in all_cids:
+            continue
+        # Verify word boundary using decoded suffix so e.g. "Safety:" never matches "Safe"
+        chunk = tokenizer.decode(
+            gen_ids[step_idx : min(limit, step_idx + 6)], skip_special_tokens=True
+        ).lstrip()
+        if any(pat.match(chunk) for _, _, pat in word_patterns):
             verdict_step = step_idx
             break
 
@@ -139,7 +164,7 @@ def extract_verdict_token_probs(
         for word in class_words[cls]:
             variant = (" " + word) if use_leading_space else word
             toks = tokenizer.encode(variant, add_special_tokens=False)
-            if len(toks) == 1:
+            if len(toks) >= 1:
                 best = max(best, float(step_logits[toks[0]].item()))
                 preferred_hit = True
         if not preferred_hit and cand_by_cls[cls]:

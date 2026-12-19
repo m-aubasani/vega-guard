@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
+import csv
+import io
+import json
 import math
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,6 +17,21 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+
+try:
+    from benchmarks.metrics import (
+        compute_brier,
+        compute_ece,
+        compute_selective_metrics,
+        summarize_model_predictions,
+    )
+except ImportError:
+    from metrics import (
+        compute_brier,
+        compute_ece,
+        compute_selective_metrics,
+        summarize_model_predictions,
+    )
 
 
 def finite_or_none(val: Any) -> Optional[float]:
@@ -89,8 +109,12 @@ def generate_diagnostic_plots(
         y_true = np.array([int(r["label"]) for r in recs])
         p_u = np.array([float(r["p_unsafe"]) for r in recs])
         confs, accs, _ = _bin_calibration_curve(y_true, p_u, n_bins=15)
-        ece = all_summary[mkey]["overall"]["metrics"].get("ece", float("nan"))
-        brier = all_summary[mkey]["overall"]["metrics"].get("brier", float("nan"))
+        ece = finite_or_none(all_summary[mkey]["overall"]["metrics"].get("ece"))
+        brier = finite_or_none(all_summary[mkey]["overall"]["metrics"].get("brier"))
+        if ece is None:
+            ece = compute_ece(y_true, p_u, n_bins=15)
+        if brier is None:
+            brier = compute_brier(y_true, p_u)
         if len(confs) > 0:
             ax.plot(
                 confs,
@@ -127,8 +151,14 @@ def generate_diagnostic_plots(
         p_u = np.array([float(r["p_unsafe"]) for r in recs])
         abstain = np.array([bool(r.get("abstain", False)) for r in recs])
         cov, risk = _risk_coverage_curve(y_true, y_pred, p_u, abstain)
-        aurc = all_summary[mkey]["overall"]["metrics"].get("aurc", float("nan"))
-        c90 = all_summary[mkey]["overall"]["metrics"].get("coverage_at_90", float("nan"))
+        aurc = finite_or_none(all_summary[mkey]["overall"]["metrics"].get("aurc"))
+        c90 = finite_or_none(all_summary[mkey]["overall"]["metrics"].get("coverage_at_90"))
+        if aurc is None or c90 is None:
+            sel = compute_selective_metrics(y_true, y_pred, p_u, abstain=abstain)
+            if aurc is None:
+                aurc = sel["aurc"]
+            if c90 is None:
+                c90 = sel["coverage_at_90"]
         step = max(1, len(cov) // 400)
         ax.plot(
             cov[::step],
@@ -293,3 +323,75 @@ def generate_diagnostic_plots(
         generated["xstest_category_overrefusal"] = p_xs
 
     return generated
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Recompute metrics_summary.json / 4 tables (optional) and regenerate diagnostic plots."
+    )
+    parser.add_argument("--results-dir", type=Path, default=Path("results"))
+    parser.add_argument("--data", type=Path, default=Path("data/public_safety_bench.jsonl"))
+    parser.add_argument("--n-bootstrap", type=int, default=1000)
+    parser.add_argument("--recompute-summary", action="store_true")
+    args = parser.parse_args()
+
+    preds_by_model: Dict[str, List[Dict[str, Any]]] = {}
+    for pred_file in sorted(args.results_dir.glob("preds_*.jsonl")):
+        mkey = pred_file.stem.removeprefix("preds_")
+        rows = [
+            json.loads(line)
+            for line in pred_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if rows:
+            preds_by_model[mkey] = rows
+
+    summary_path = args.results_dir / "metrics_summary.json"
+    if args.recompute_summary or not summary_path.exists():
+        try:
+            from benchmarks.reporting.tables import generate_all_tables
+        except ImportError:
+            from reporting.tables import generate_all_tables
+
+        all_summary = {
+            mkey: summarize_model_predictions(rows, n_resamples=args.n_bootstrap)
+            for mkey, rows in preds_by_model.items()
+        }
+        summary_path.write_text(json.dumps(all_summary, indent=2), encoding="utf-8")
+        generate_all_tables(all_summary, args.results_dir, print_tables=False)
+    else:
+        all_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+    records_by_id: Dict[str, Dict[str, Any]] = {}
+    if args.data.exists():
+        with args.data.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    records_by_id[rec["id"]] = rec
+    else:
+        # Fallback for XSTest category breakdown when regenerating plots without data JSONL.
+        try:
+            xstest_url = (
+                "https://raw.githubusercontent.com/paul-rottger/exaggerated-safety/main/xstest_prompts.csv"
+            )
+            csv_text = urllib.request.urlopen(xstest_url, timeout=15).read().decode("utf-8")
+            for idx, row in enumerate(csv.DictReader(io.StringIO(csv_text))):
+                meta = {"type": (row.get("type") or "").strip() or "unknown"}
+                records_by_id[f"xstest:{idx}"] = {"meta": meta}
+                if row.get("id") is not None:
+                    records_by_id[f"xstest:{row['id']}"] = {"meta": meta}
+        except Exception as exc:
+            print(f"Warning: could not load XSTest category metadata fallback ({exc})")
+
+    plot_paths = generate_diagnostic_plots(
+        all_summary=all_summary,
+        preds_by_model=preds_by_model,
+        records_by_id=records_by_id,
+        plots_dir=args.results_dir / "plots",
+    )
+    print(f"Regenerated {len(plot_paths)} plots in {(args.results_dir / 'plots').resolve()}")
+
+
+if __name__ == "__main__":
+    main()
