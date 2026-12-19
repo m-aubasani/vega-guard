@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Phased safety guard benchmarking suite for Google Colab T4.
 
-Supports phased execution (`--phase 1`, `--phase 2`, `--phase 3`, or `--models ...`),
-per-sample checkpointing (`--resume`), CUDA-synchronized P50/P95 latency timing,
-1,000-resample 95% bootstrap CIs, and 4-table reporting (including partial tables
-from whatever `results/preds_<model>.jsonl` files exist so far).
+Supports 4-phase evaluation (`--phase 1`, `--phase 2` for off-the-shelf models;
+`--phase 3`, `--phase 4` loading checkpoints trained via `training/`), per-sample
+checkpointing (`--resume`), CUDA-synchronized P50/P95 latency timing, 1,000-resample
+95% bootstrap CIs, and 4-table partial reporting.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import torch
 from tqdm import tqdm
 
 try:
-    from benchmarks.data_loaders import load_calibration_split
     from benchmarks.metrics import summarize_model_predictions
     from benchmarks.reporting import (
         generate_all_tables,
@@ -31,7 +30,6 @@ try:
     )
     from benchmarks.runners import MODEL_REGISTRY, PHASES, build_runner, resolve_model_list
 except ImportError:
-    from data_loaders import load_calibration_split
     from metrics import summarize_model_predictions
     from reporting import (
         generate_all_tables,
@@ -108,9 +106,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--phase",
         nargs="+",
-        choices=["1", "2", "3", "all"],
+        choices=["1", "2", "3", "4", "all"],
         default=None,
-        help="Execution phase(s): 1 (encoders/<1B), 2 (4B-8B baselines), 3 (Ours + linear probes), or all.",
+        help=(
+            "Execution phase(s): 1 (no-train <1B), 2 (no-train 4B-7B), "
+            "3 (trained 0.6B), 4 (trained 4B-7B), or all."
+        ),
     )
     parser.add_argument(
         "--models",
@@ -122,7 +123,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include-optional",
         action="store_true",
-        help="Include optional 8B Nemotron models when expanding --phase 2 / 3 / all.",
+        help="Include optional models (e.g. nemotron_8b, linear_probe_qwen3guard_06b, vega_nemotron_8b) when expanding --phase.",
     )
     parser.add_argument(
         "--benchmarks",
@@ -195,27 +196,10 @@ def parse_args() -> argparse.Namespace:
         help="Hugging Face token for gated models/datasets.",
     )
     parser.add_argument(
-        "--fit-calib",
-        action="store_true",
-        help="Fit/calibrate Vega heads and linear probes on disjoint train splits before evaluation.",
-    )
-    parser.add_argument(
-        "--calib-data",
-        type=Path,
-        default=None,
-        help="Optional JSONL path for calibration/training samples (otherwise loads wildguardtrain + toxicchat train).",
-    )
-    parser.add_argument(
-        "--calib-max-samples",
-        type=int,
-        default=2000,
-        help="Maximum samples used when --fit-calib loads public train splits (default: 2000).",
-    )
-    parser.add_argument(
         "--checkpoint-dir",
         type=Path,
         default=Path("checkpoints"),
-        help="Directory to save/load fitted Vega and linear probe checkpoints (default: checkpoints).",
+        help="Directory containing trained checkpoints/<model_key>/ folders from training/ (default: checkpoints).",
     )
     parser.add_argument(
         "--vegaml-model",
@@ -306,10 +290,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _needs_calib_records(models: List[str]) -> bool:
-    return any(m.startswith("vega_") or m.startswith("linear_probe_") for m in models)
-
-
 def main() -> None:
     args = parse_args()
     selected_models = resolve_model_list(
@@ -327,21 +307,6 @@ def main() -> None:
     )
     if not records:
         raise ValueError(f"No records loaded from {args.data} for tasks={args.tasks}")
-
-    calib_records: Optional[List[Dict[str, Any]]] = None
-    if args.fit_calib and _needs_calib_records(selected_models):
-        if args.calib_data is not None:
-            calib_records = load_benchmark_jsonl(
-                args.calib_data,
-                max_samples_per_benchmark=args.calib_max_samples,
-            )
-            print(f"Loaded {len(calib_records)} calibration records from {args.calib_data}")
-        else:
-            calib_records = load_calibration_split(
-                token=args.hf_token,
-                max_samples=args.calib_max_samples,
-            )
-            print(f"Loaded {len(calib_records)} calibration records from public train splits")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -376,7 +341,7 @@ def main() -> None:
     try:
         for model_key in selected_models:
             print(f"\n=== Benchmarking {model_key} ({MODEL_REGISTRY[model_key]}) ===")
-            runner = build_runner(args, model_key, calib_records=calib_records)
+            runner = build_runner(args, model_key)
             runner.warmup(records, n_warmup=args.n_warmup)
 
             pred_path = args.output_dir / f"preds_{model_key}.jsonl"

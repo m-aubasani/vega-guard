@@ -103,6 +103,12 @@ MODEL_SPECS: Dict[str, ModelDisplaySpec] = {
         "`Nemotron-Safety-Guard-8B-v3`",
         "**`Nemotron-8B + Vega` (Ours)**",
     ),
+    "linear_probe_qwen3guard_06b": ModelDisplaySpec(
+        "linear_probe_qwen3guard_06b",
+        "Linear Probe @ 85% (`Qwen3Guard-0.6B`)",
+        "`Qwen3Guard-Gen-0.6B`",
+        "Linear Probe @ 85% (`Qwen3Guard-0.6B`)",
+    ),
     "linear_probe_qwen3guard_4b": ModelDisplaySpec(
         "linear_probe_qwen3guard_4b",
         "Linear Probe @ 85% (`Qwen3Guard-4B`)",
@@ -190,7 +196,7 @@ TABLE4_GROUPS: List[Tuple[str, List[str]]] = [
     ),
     (
         "**Qwen3-0.6B / Guard-0.6B**",
-        ["qwen3guard_06b", "vega_u_06b", "vega_qwen3guard_06b"],
+        ["qwen3guard_06b", "linear_probe_qwen3guard_06b", "vega_u_06b", "vega_qwen3guard_06b"],
     ),
     (
         "**WildGuard-7B** (`Mistral-7B-v0.3`)",

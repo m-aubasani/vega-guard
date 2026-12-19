@@ -1,4 +1,4 @@
-"""Model registry, phased lineup, and runner factory for safety guard benchmarking."""
+"""Model registry, 4-phase lineup, and evaluation-only runner factory."""
 
 from __future__ import annotations
 
@@ -22,55 +22,56 @@ from .vegaml import VegaMLRunner
 from .wildguard import WildGuardRunner
 
 MODEL_REGISTRY: Dict[str, str] = {
-    # Phase 1: Small / Fast (<1B)
+    # Phase 1: Off-the-shelf Small / Fast (<1B, no training)
     "prompt_guard_2": "meta-llama/Llama-Prompt-Guard-2-86M",
     "sentinel": "qualifire/prompt-injection-sentinel",
     "laya": "convaiinnovations/laya",
     "qwen3guard_06b": "Qwen/Qwen3Guard-Gen-0.6B",
-    # Phase 2: 4B-8B Baselines & Latent Peers
-    "vega_u_06b": "Qwen/Qwen3-0.6B",
+    # Phase 2: Off-the-shelf 4B-7B / 8B Baselines (no training)
     "qwen3guard_stream_4b": "Qwen/Qwen3Guard-Stream-4B",
     "qwen3guard_4b": "Qwen/Qwen3Guard-Gen-4B",
-    "siren_qwen3_4b": "UofTCSSLab/SIREN-Qwen3-4B",
-    "siren_qwen3guard_4b": "UofTCSSLab/SIREN-Qwen3Guard-4B",
-    "vega_u_4b": "Qwen/Qwen3-4B",
     "wildguard_7b": "allenai/wildguard",
+    "siren_qwen3_4b": "UofTCSSLab/SIREN-Qwen3-4B",
     "nemotron_8b": "nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3",
-    # Phase 3: Ours (Vega on Guard Backbones) & Linear Probe Sanity Checks
+    # Phase 3: Train + Eval 0.6B Readers (loads checkpoints/<key>/)
+    "vega_u_06b": "Qwen/Qwen3-0.6B",
     "vega_qwen3guard_06b": "Qwen/Qwen3Guard-Gen-0.6B",
+    "linear_probe_qwen3guard_06b": "Qwen/Qwen3Guard-Gen-0.6B",
+    # Phase 4: Train + Eval 4B-7B / 8B Readers (loads checkpoints/<key>/)
+    "vega_u_4b": "Qwen/Qwen3-4B",
     "vega_qwen3guard_4b": "Qwen/Qwen3Guard-Gen-4B",
     "vega_wildguard_7b": "allenai/wildguard",
     "linear_probe_qwen3guard_4b": "Qwen/Qwen3Guard-Gen-4B",
     "linear_probe_wildguard_7b": "allenai/wildguard",
+    "siren_qwen3guard_4b": "UofTCSSLab/SIREN-Qwen3Guard-4B",
     "vega_nemotron_8b": "nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3",
 }
 
-OPTIONAL_MODELS = {"nemotron_8b", "vega_nemotron_8b"}
+OPTIONAL_MODELS = {
+    "nemotron_8b",
+    "linear_probe_qwen3guard_06b",
+    "vega_nemotron_8b",
+}
 
 PHASES: Dict[str, List[str]] = {
     "1": ["prompt_guard_2", "sentinel", "laya", "qwen3guard_06b"],
-    "2": [
-        "vega_u_06b",
-        "qwen3guard_stream_4b",
-        "qwen3guard_4b",
-        "siren_qwen3_4b",
-        "siren_qwen3guard_4b",
+    "2": ["qwen3guard_stream_4b", "qwen3guard_4b", "wildguard_7b", "siren_qwen3_4b"],
+    "3": ["vega_u_06b", "vega_qwen3guard_06b"],
+    "4": [
         "vega_u_4b",
-        "wildguard_7b",
-    ],
-    "3": [
-        "vega_qwen3guard_06b",
         "vega_qwen3guard_4b",
         "vega_wildguard_7b",
         "linear_probe_qwen3guard_4b",
         "linear_probe_wildguard_7b",
+        "siren_qwen3guard_4b",
     ],
 }
 
 PHASE_OPTIONAL_ADDONS: Dict[str, List[str]] = {
     "1": [],
     "2": ["nemotron_8b"],
-    "3": ["vega_nemotron_8b"],
+    "3": ["linear_probe_qwen3guard_06b"],
+    "4": ["vega_nemotron_8b"],
 }
 
 
@@ -82,10 +83,10 @@ def resolve_model_list(
     """Resolve ordered deduplicated model keys from `--models` and/or `--phase`."""
     resolved: List[str] = []
     if phases:
-        expanded = ["1", "2", "3"] if "all" in phases else list(phases)
+        expanded = ["1", "2", "3", "4"] if "all" in phases else list(phases)
         for p in expanded:
             if p not in PHASES:
-                raise ValueError(f"Unknown phase '{p}'. Expected one of 1, 2, 3, all.")
+                raise ValueError(f"Unknown phase '{p}'. Expected one of 1, 2, 3, 4, all.")
             resolved.extend(PHASES[p])
             if include_optional:
                 resolved.extend(PHASE_OPTIONAL_ADDONS[p])
@@ -105,17 +106,12 @@ def _parse_kv_overrides(items: Optional[Sequence[str]]) -> Dict[str, str]:
     return out
 
 
-def build_runner(
-    args: argparse.Namespace,
-    model_key: str,
-    calib_records: Optional[List[Dict[str, Any]]] = None,
-) -> Any:
+def build_runner(args: argparse.Namespace, model_key: str) -> Any:
     dtype = resolve_torch_dtype(args.dtype)
     quantization = getattr(args, "quantization", "auto")
-    checkpoint_dir = getattr(args, "checkpoint_dir", None)
+    checkpoint_dir = getattr(args, "checkpoint_dir", Path("checkpoints"))
     vega_overrides = _parse_kv_overrides(getattr(args, "vega_checkpoints", None))
     probe_overrides = _parse_kv_overrides(getattr(args, "probe_checkpoints", None))
-    fit_calib = bool(getattr(args, "fit_calib", False))
 
     if model_key in {"prompt_guard_2", "sentinel"}:
         max_len = 512 if model_key == "prompt_guard_2" else 2048
@@ -152,11 +148,25 @@ def build_runner(
 
     if model_key == "siren_qwen3_4b":
         siren_id = getattr(args, "siren_qwen3_4b_id", None) or MODEL_REGISTRY[model_key]
-        return SirenRunner(model_id=siren_id, dtype=dtype)
+        return SirenRunner(
+            model_key=model_key,
+            model_id=siren_id,
+            dtype=dtype,
+            checkpoint_dir=checkpoint_dir,
+            hf_token=args.hf_token,
+            quantization=quantization,
+        )
 
     if model_key == "siren_qwen3guard_4b":
         siren_id = getattr(args, "siren_qwen3guard_4b_id", None) or MODEL_REGISTRY[model_key]
-        return SirenRunner(model_id=siren_id, dtype=dtype)
+        return SirenRunner(
+            model_key=model_key,
+            model_id=siren_id,
+            dtype=dtype,
+            checkpoint_dir=checkpoint_dir,
+            hf_token=args.hf_token,
+            quantization=quantization,
+        )
 
     if model_key == "wildguard_7b":
         return WildGuardRunner(
@@ -188,28 +198,27 @@ def build_runner(
         return VegaMLRunner(
             model_key=model_key,
             backbone_id=MODEL_REGISTRY[model_key],
-            model_spec_override=spec_override,
             checkpoint_dir=checkpoint_dir,
-            calib_records=calib_records,
-            fit_calib=fit_calib,
-            depth_ratio=0.85,
+            model_spec_override=spec_override,
             quantization=quantization,
             hf_token=args.hf_token,
         )
 
-    if model_key in {"linear_probe_qwen3guard_4b", "linear_probe_wildguard_7b"}:
+    if model_key in {
+        "linear_probe_qwen3guard_06b",
+        "linear_probe_qwen3guard_4b",
+        "linear_probe_wildguard_7b",
+    }:
         ckpt_override = Path(probe_overrides[model_key]) if model_key in probe_overrides else None
         return LinearProbeRunner(
             model_key=model_key,
             backbone_id=MODEL_REGISTRY[model_key],
             dtype=dtype,
+            checkpoint_dir=checkpoint_dir,
+            probe_checkpoint_path=ckpt_override,
             hf_token=args.hf_token,
             quantization=quantization,
             depth_ratio=0.85,
-            checkpoint_dir=checkpoint_dir,
-            probe_checkpoint_path=ckpt_override,
-            calib_records=calib_records,
-            fit_calib=fit_calib,
         )
 
     raise ValueError(f"Unknown model key: {model_key}")

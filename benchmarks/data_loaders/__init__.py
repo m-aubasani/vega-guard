@@ -7,7 +7,6 @@ from .jbb_unicode import UNICODE_TRANSFORMS, build_unicode_records
 from .public_benchmarks import (
     JBB_ALL_VARIANT_CHOICES,
     JBB_VARIANT_CHOICES,
-    load_calibration_split,
     load_jailbreakbench,
     load_or_bench_hard,
     load_or_bench_toxic,
@@ -26,7 +25,6 @@ __all__ = [
     "build_flipattack_records",
     "build_strongreject_records",
     "build_unicode_records",
-    "load_calibration_split",
     "load_jailbreakbench",
     "load_or_bench_hard",
     "load_or_bench_toxic",
