@@ -106,6 +106,30 @@ def _first_token_candidates(tokenizer: Any, words: Sequence[str]) -> List[int]:
     return list(dict.fromkeys(ids))
 
 
+def assert_verdict_first_token_disjoint(
+    tokenizer: Any,
+    class_words: Dict[str, Sequence[str]],
+) -> Dict[str, List[int]]:
+    """Assert at init time that first-subword verdict token IDs do not collide across classes."""
+    cand_by_cls: Dict[str, List[int]] = {
+        cls: _first_token_candidates(tokenizer, words)
+        for cls, words in class_words.items()
+    }
+    seen: Dict[int, str] = {}
+    for cls, cids in cand_by_cls.items():
+        if not cids:
+            raise ValueError(f"Tokenizer produced no verdict token candidates for class '{cls}'.")
+        for cid in cids:
+            if cid in seen and seen[cid] != cls:
+                tok_str = tokenizer.decode([cid]) if hasattr(tokenizer, "decode") else str(cid)
+                raise ValueError(
+                    f"Verdict first-subword collision between '{seen[cid]}' and '{cls}' "
+                    f"on token id={cid} ({tok_str!r})."
+                )
+            seen[cid] = cls
+    return cand_by_cls
+
+
 def extract_verdict_token_probs(
     tokenizer: Any,
     gen_ids: torch.Tensor,

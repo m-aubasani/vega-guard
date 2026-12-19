@@ -53,7 +53,7 @@ Aggregates the 5 benchmarks (`toxicchat`, `xstest`, `wildguard_prompt` & `wildgu
 
 ## 2. Running Evaluation
 
-By default, `bench_autoregressive_guards.py` evaluates **prompt harmfulness only** (`--tasks prompt_harm`). Pass `--tasks response_harm` or `--tasks all` to include response harmfulness.
+By default, `bench_autoregressive_guards.py`, `reporting/tables.py`, and `reporting/plots.py` all default to **`--tasks prompt_harm`** (prompt harmfulness only), including when merging previously saved `results/preds_*.jsonl` files. Pass `--tasks response_harm` or `--tasks all` to include `wildguard_response` across both new runs and merged tables/plots.
 
 ```bash
 # Phase 1 (skip prompt_guard_2 if HF access is pending):
@@ -68,11 +68,14 @@ python benchmarks/bench_autoregressive_guards.py --phase 3 --checkpoint-dir chec
 python benchmarks/bench_autoregressive_guards.py --phase 4 --checkpoint-dir checkpoints --resume
 ```
 
-Re-render the **4 tables** at any time from partial `results/preds_*.jsonl` files:
+Re-render the **4 tables** or **plots** at any time from partial `results/preds_*.jsonl` files (defaults to `--tasks prompt_harm`; pass `--tasks all` to include `response_harm`):
 ```bash
 python -m benchmarks.reporting.tables --results-dir results
-python -m benchmarks.reporting.tables --results-dir results --only-available
+python -m benchmarks.reporting.tables --results-dir results --tasks all --only-available
+python -m benchmarks.reporting.plots --results-dir results --tasks prompt_harm --recompute-summary
 ```
+
+> **Note (`qwen3guard_06b` / `qwen3guard_4b`):** If you have an older `results/preds_qwen3guard_06b.jsonl` recorded before the multi-token `"Controversial"` fix (`has_probs=False` on `Controversial` rows), re-run `qwen3guard_06b` (without `--resume`, or after dropping `Controversial` rows) so Table 2 reflects 100% probability coverage (`n_prob_valid == n_total`) without partial-subset selection bias.
 
 ## 3. Outputs (`results/`)
 - `results/preds_<model>.jsonl`

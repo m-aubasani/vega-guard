@@ -21,7 +21,7 @@ import torch
 from tqdm import tqdm
 
 try:
-    from benchmarks.metrics import summarize_model_predictions
+    from benchmarks.metrics import filter_records_by_tasks, summarize_model_predictions
     from benchmarks.reporting import (
         generate_all_tables,
         generate_diagnostic_plots,
@@ -30,7 +30,7 @@ try:
     )
     from benchmarks.runners import MODEL_REGISTRY, PHASES, build_runner, resolve_model_list
 except ImportError:
-    from metrics import summarize_model_predictions
+    from metrics import filter_records_by_tasks, summarize_model_predictions
     from reporting import (
         generate_all_tables,
         generate_diagnostic_plots,
@@ -377,14 +377,17 @@ def main() -> None:
             preds_by_model[model_key] = model_preds
 
         # Merge any previously completed `preds_<model>.jsonl` files so partial tables
-        # include all models evaluated across earlier phases.
+        # and plots reflect the same `--tasks` scope across all evaluated models.
         for pred_file in sorted(args.output_dir.glob("preds_*.jsonl")):
             mkey = pred_file.stem.removeprefix("preds_")
             if mkey not in preds_by_model:
-                loaded_preds = load_predictions_jsonl(pred_file)
+                loaded_preds = filter_records_by_tasks(
+                    load_predictions_jsonl(pred_file), args.tasks
+                )
                 if loaded_preds:
                     preds_by_model[mkey] = loaded_preds
-                    if mkey not in all_summary:
+                    cached_n = all_summary.get(mkey, {}).get("overall", {}).get("n")
+                    if mkey not in all_summary or cached_n != len(loaded_preds):
                         all_summary[mkey] = summarize_model_predictions(
                             loaded_preds, n_resamples=args.n_bootstrap
                         )

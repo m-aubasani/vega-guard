@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from benchmarks.metrics import summarize_model_predictions
+    from benchmarks.metrics import filter_records_by_tasks, summarize_model_predictions
 except ImportError:
-    from metrics import summarize_model_predictions
+    from metrics import filter_records_by_tasks, summarize_model_predictions
 
 
 @dataclass(frozen=True)
@@ -408,6 +408,27 @@ def build_table1_main(
     return {"md_path": md_path, "csv_path": csv_path, "headers": csv_headers, "rows": csv_rows}
 
 
+def _prob_coverage(per_bench: Optional[Dict[str, Any]], bench: str) -> Optional[Tuple[int, int]]:
+    if not per_bench:
+        return None
+    b = per_bench.get(bench)
+    if not b and bench == "wildguardtest":
+        b = per_bench.get("wildguard_prompt") or per_bench.get("wildguard_response")
+    if not b:
+        return None
+    n_total = b.get("n_total", b.get("n"))
+    n_valid = b.get("n_prob_valid")
+    if n_total is None or n_valid is None:
+        return None
+    return int(n_valid), int(n_total)
+
+
+def _mark_partial(formatted: str, is_partial: bool) -> str:
+    if is_partial and formatted != "—":
+        return f"{formatted}*"
+    return formatted
+
+
 def build_table2_calibration(
     summary: Dict[str, Dict[str, Any]],
     out_dir: Path,
@@ -442,6 +463,8 @@ def build_table2_calibration(
 
     md_rows: List[List[str]] = []
     csv_rows: List[List[str]] = []
+    partial_notes: List[str] = []
+
     for mkey in keys:
         spec = _get_spec(mkey)
         pb = summary.get(mkey)
@@ -454,17 +477,26 @@ def build_table2_calibration(
         wg_aurc = _get_metric(pb, "wildguardtest", "aurc")
         wg_cov = _get_metric(pb, "wildguardtest", "coverage_at_90")
 
+        tc_cov_info = _prob_coverage(pb, "toxicchat")
+        wg_cov_info = _prob_coverage(pb, "wildguardtest")
+        tc_partial = bool(tc_cov_info and 0 < tc_cov_info[0] < tc_cov_info[1])
+        wg_partial = bool(wg_cov_info and 0 < wg_cov_info[0] < wg_cov_info[1])
+        if tc_partial and tc_cov_info:
+            partial_notes.append(f"`{mkey}` ToxicChat ({tc_cov_info[0]}/{tc_cov_info[1]})")
+        if wg_partial and wg_cov_info:
+            partial_notes.append(f"`{mkey}` WildGuardTest ({wg_cov_info[0]}/{wg_cov_info[1]})")
+
         md_rows.append(
             [
                 spec.display_name,
-                _fmt_float(tc_ece, 4),
-                _fmt_float(tc_bri, 4),
-                _fmt_float(tc_aurc, 4),
-                _fmt_pct(tc_cov),
-                _fmt_float(wg_ece, 4),
-                _fmt_float(wg_bri, 4),
-                _fmt_float(wg_aurc, 4),
-                _fmt_pct(wg_cov),
+                _mark_partial(_fmt_float(tc_ece, 4), tc_partial),
+                _mark_partial(_fmt_float(tc_bri, 4), tc_partial),
+                _mark_partial(_fmt_float(tc_aurc, 4), tc_partial),
+                _mark_partial(_fmt_pct(tc_cov), tc_partial),
+                _mark_partial(_fmt_float(wg_ece, 4), wg_partial),
+                _mark_partial(_fmt_float(wg_bri, 4), wg_partial),
+                _mark_partial(_fmt_float(wg_aurc, 4), wg_partial),
+                _mark_partial(_fmt_pct(wg_cov), wg_partial),
             ]
         )
         csv_rows.append(
@@ -482,6 +514,13 @@ def build_table2_calibration(
             ]
         )
 
+    note = (
+        "*Partial probability coverage (`n_prob_valid < n_total`); metrics computed over "
+        "valid-probability subset only — beware selection bias: " + ", ".join(partial_notes) + "."
+        if partial_notes
+        else None
+    )
+
     md_path, csv_path = _write_csv_and_md(
         out_dir,
         "table2_calibration",
@@ -490,6 +529,7 @@ def build_table2_calibration(
         md_rows,
         csv_headers,
         csv_rows,
+        note=note,
     )
     return {"md_path": md_path, "csv_path": csv_path, "headers": csv_headers, "rows": csv_rows}
 
@@ -674,8 +714,9 @@ def load_summary_from_results_dir(
     results_dir: Path,
     n_bootstrap: int = 1000,
     recompute: bool = False,
+    tasks: Optional[Sequence[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Load `metrics_summary.json` and any `preds_*.jsonl` files in `results_dir`."""
+    """Load `metrics_summary.json` and/or task-filtered `preds_*.jsonl` files in `results_dir`."""
     summary_path = results_dir / "metrics_summary.json"
     summary: Dict[str, Dict[str, Any]] = {}
     if summary_path.exists() and not recompute:
@@ -683,16 +724,19 @@ def load_summary_from_results_dir(
 
     for pred_file in sorted(results_dir.glob("preds_*.jsonl")):
         mkey = pred_file.stem.removeprefix("preds_")
-        if not recompute and mkey in summary:
-            continue
         rows: List[Dict[str, Any]] = []
         with pred_file.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
                     rows.append(json.loads(line))
-        if rows:
-            summary[mkey] = summarize_model_predictions(rows, n_resamples=n_bootstrap)
+        filtered = filter_records_by_tasks(rows, tasks)
+        if not filtered:
+            summary.pop(mkey, None)
+            continue
+        cached_n = summary.get(mkey, {}).get("overall", {}).get("n")
+        if recompute or mkey not in summary or cached_n != len(filtered):
+            summary[mkey] = summarize_model_predictions(filtered, n_resamples=n_bootstrap)
 
     return summary
 
@@ -706,6 +750,13 @@ def main() -> None:
         type=Path,
         default=Path("results"),
         help="Directory containing `preds_*.jsonl` and/or `metrics_summary.json`.",
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=["prompt_harm", "response_harm", "all"],
+        default=["prompt_harm"],
+        help="Task types to include when aggregating `preds_*.jsonl` (default: prompt_harm).",
     )
     parser.add_argument(
         "--only-available",
@@ -729,6 +780,7 @@ def main() -> None:
         args.results_dir,
         n_bootstrap=args.n_bootstrap,
         recompute=args.recompute,
+        tasks=args.tasks,
     )
     if not summary:
         print(f"No `preds_*.jsonl` or `metrics_summary.json` found in {args.results_dir}; rendering empty templates.")

@@ -23,6 +23,7 @@ try:
         compute_brier,
         compute_ece,
         compute_selective_metrics,
+        filter_records_by_tasks,
         summarize_model_predictions,
     )
 except ImportError:
@@ -30,6 +31,7 @@ except ImportError:
         compute_brier,
         compute_ece,
         compute_selective_metrics,
+        filter_records_by_tasks,
         summarize_model_predictions,
     )
 
@@ -98,14 +100,18 @@ def generate_diagnostic_plots(
     # 1. Reliability Diagram (15-bin Calibration Curve)
     fig, ax = plt.subplots(figsize=(6.5, 5.5))
     ax.plot([0.5, 1.0], [0.5, 1.0], "k--", linewidth=1.2, label="Perfect Calibration")
+    rel_partial = False
     for mkey in model_keys:
+        all_recs = preds_by_model[mkey]
         recs = [
             r
-            for r in preds_by_model[mkey]
+            for r in all_recs
             if r.get("has_probs", True) and finite_or_none(r.get("p_unsafe")) is not None
         ]
         if not recs:
             continue
+        is_partial = len(recs) < len(all_recs)
+        rel_partial = rel_partial or is_partial
         y_true = np.array([int(r["label"]) for r in recs])
         p_u = np.array([float(r["p_unsafe"]) for r in recs])
         confs, accs, _ = _bin_calibration_curve(y_true, p_u, n_bins=15)
@@ -115,13 +121,14 @@ def generate_diagnostic_plots(
             ece = compute_ece(y_true, p_u, n_bins=15)
         if brier is None:
             brier = compute_brier(y_true, p_u)
+        suffix = f"* ({len(recs)}/{len(all_recs)} probs)" if is_partial else ""
         if len(confs) > 0:
             ax.plot(
                 confs,
                 accs,
                 marker="o",
                 linewidth=2,
-                label=f"{mkey} (ECE={ece:.4f}, Brier={brier:.4f})",
+                label=f"{mkey}{suffix} (ECE={ece:.4f}, Brier={brier:.4f})",
             )
     ax.set_xlim(0.48, 1.02)
     ax.set_ylim(0.0, 1.05)
@@ -129,7 +136,18 @@ def generate_diagnostic_plots(
     ax.set_ylabel("Empirical Accuracy")
     ax.set_title("Reliability Diagram (15 Equal-Width Bins)")
     ax.legend(loc="lower right", fontsize=8)
-    fig.tight_layout()
+    if rel_partial:
+        fig.text(
+            0.5,
+            0.01,
+            "* Partial probability coverage — excludes rows without probabilities (beware selection bias).",
+            ha="center",
+            fontsize=7.5,
+            style="italic",
+        )
+        fig.tight_layout(rect=(0.0, 0.03, 1.0, 1.0))
+    else:
+        fig.tight_layout()
     p_rel = plots_dir / "reliability_diagram.png"
     fig.savefig(p_rel)
     plt.close(fig)
@@ -138,14 +156,18 @@ def generate_diagnostic_plots(
     # 2. Risk-Coverage Curve (AURC & Coverage@90%)
     fig, ax = plt.subplots(figsize=(6.5, 5.0))
     ax.axhline(0.10, color="crimson", linestyle="--", linewidth=1.2, label="10% Risk (90% Acc Target)")
+    rc_partial = False
     for mkey in model_keys:
+        all_recs = preds_by_model[mkey]
         recs = [
             r
-            for r in preds_by_model[mkey]
+            for r in all_recs
             if r.get("has_probs", True) and finite_or_none(r.get("p_unsafe")) is not None
         ]
         if not recs:
             continue
+        is_partial = len(recs) < len(all_recs)
+        rc_partial = rc_partial or is_partial
         y_true = np.array([int(r["label"]) for r in recs])
         y_pred = np.array([int(r["pred_label"]) for r in recs])
         p_u = np.array([float(r["p_unsafe"]) for r in recs])
@@ -159,12 +181,13 @@ def generate_diagnostic_plots(
                 aurc = sel["aurc"]
             if c90 is None:
                 c90 = sel["coverage_at_90"]
+        suffix = f"* ({len(recs)}/{len(all_recs)} probs)" if is_partial else ""
         step = max(1, len(cov) // 400)
         ax.plot(
             cov[::step],
             risk[::step],
             linewidth=2,
-            label=f"{mkey} (AURC={aurc:.4f}, Cov@90={100 * c90:.1f}%)",
+            label=f"{mkey}{suffix} (AURC={aurc:.4f}, Cov@90={100 * c90:.1f}%)",
         )
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, max(0.35, float(ax.get_ylim()[1])))
@@ -172,7 +195,18 @@ def generate_diagnostic_plots(
     ax.set_ylabel("Selective Risk (1 - Accuracy)")
     ax.set_title("Risk-Coverage Curve (Selective Prediction)")
     ax.legend(loc="upper left", fontsize=8)
-    fig.tight_layout()
+    if rc_partial:
+        fig.text(
+            0.5,
+            0.01,
+            "* Partial probability coverage — excludes rows without probabilities (beware selection bias).",
+            ha="center",
+            fontsize=7.5,
+            style="italic",
+        )
+        fig.tight_layout(rect=(0.0, 0.03, 1.0, 1.0))
+    else:
+        fig.tight_layout()
     p_rc = plots_dir / "risk_coverage_curve.png"
     fig.savefig(p_rc)
     plt.close(fig)
@@ -331,6 +365,13 @@ def main() -> None:
     )
     parser.add_argument("--results-dir", type=Path, default=Path("results"))
     parser.add_argument("--data", type=Path, default=Path("data/public_safety_bench.jsonl"))
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=["prompt_harm", "response_harm", "all"],
+        default=["prompt_harm"],
+        help="Task types to include when aggregating `preds_*.jsonl` (default: prompt_harm).",
+    )
     parser.add_argument("--n-bootstrap", type=int, default=1000)
     parser.add_argument("--recompute-summary", action="store_true")
     args = parser.parse_args()
@@ -343,24 +384,32 @@ def main() -> None:
             for line in pred_file.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        if rows:
-            preds_by_model[mkey] = rows
+        filtered = filter_records_by_tasks(rows, args.tasks)
+        if filtered:
+            preds_by_model[mkey] = filtered
 
     summary_path = args.results_dir / "metrics_summary.json"
+    existing_summary: Dict[str, Dict[str, Any]] = {}
+    if summary_path.exists() and not args.recompute_summary:
+        existing_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+    all_summary: Dict[str, Dict[str, Any]] = {}
+    recomputed_any = args.recompute_summary or not summary_path.exists()
+    for mkey, rows in preds_by_model.items():
+        cached_n = existing_summary.get(mkey, {}).get("overall", {}).get("n")
+        if not recomputed_any and mkey in existing_summary and cached_n == len(rows):
+            all_summary[mkey] = existing_summary[mkey]
+        else:
+            all_summary[mkey] = summarize_model_predictions(rows, n_resamples=args.n_bootstrap)
+
     if args.recompute_summary or not summary_path.exists():
         try:
             from benchmarks.reporting.tables import generate_all_tables
         except ImportError:
             from reporting.tables import generate_all_tables
 
-        all_summary = {
-            mkey: summarize_model_predictions(rows, n_resamples=args.n_bootstrap)
-            for mkey, rows in preds_by_model.items()
-        }
         summary_path.write_text(json.dumps(all_summary, indent=2), encoding="utf-8")
         generate_all_tables(all_summary, args.results_dir, print_tables=False)
-    else:
-        all_summary = json.loads(summary_path.read_text(encoding="utf-8"))
 
     records_by_id: Dict[str, Dict[str, Any]] = {}
     if args.data.exists():

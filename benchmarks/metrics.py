@@ -11,10 +11,22 @@ Implements the six evaluation metrics for safety guard benchmarking:
 
 from __future__ import annotations
 
+import warnings
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+
+def filter_records_by_tasks(
+    records: List[Dict[str, Any]],
+    tasks: Optional[Sequence[str]],
+) -> List[Dict[str, Any]]:
+    """Filter prediction/benchmark records to the requested task(s) (`all` keeps everything)."""
+    if not tasks or "all" in tasks:
+        return records
+    allowed = set(tasks)
+    return [r for r in records if r.get("task", "prompt_harm") in allowed]
 
 
 def _safe_div(num: float, den: float, default: float = float("nan")) -> float:
@@ -205,6 +217,7 @@ def evaluate_with_bootstrap(
     records: List[Dict[str, Any]],
     n_resamples: int = 1000,
     seed: int = 42,
+    scope_label: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute point estimates, latency stats, and 95% bootstrap CIs for a list of prediction dicts.
 
@@ -217,7 +230,15 @@ def evaluate_with_bootstrap(
     """
     n = len(records)
     if n == 0:
-        return {"n": 0, "metrics": {}, "ci_95": {}, "latency": {}}
+        return {
+            "n": 0,
+            "n_total": 0,
+            "n_prob_valid": 0,
+            "has_probs": False,
+            "metrics": {},
+            "ci_95": {},
+            "latency": {},
+        }
 
     y_true = np.array([int(r["label"]) for r in records], dtype=np.int64)
     y_pred = np.array([int(r["pred_label"]) for r in records], dtype=np.int64)
@@ -229,7 +250,19 @@ def evaluate_with_bootstrap(
         ],
         dtype=bool,
     )
-    has_probs = bool(np.any(prob_mask))
+    n_prob_valid = int(np.sum(prob_mask))
+    has_probs = n_prob_valid > 0
+    if 0 < n_prob_valid < n:
+        dropped = n - n_prob_valid
+        pct = 100.0 * dropped / float(n)
+        prefix = f"[{scope_label}] " if scope_label else ""
+        warnings.warn(
+            f"{prefix}Partial probability coverage: {n_prob_valid}/{n} valid "
+            f"({dropped} rows / {pct:.1f}% lack probabilities). ECE/Brier/AURC/Cov@90% "
+            f"computed on valid subset only — beware selection bias.",
+            UserWarning,
+            stacklevel=2,
+        )
     p_unsafe = np.array(
         [float(p) if (p is not None and np.isfinite(float(p))) else float(y_hat) for p, y_hat in zip(raw_probs, y_pred)],
         dtype=np.float64,
@@ -283,6 +316,8 @@ def evaluate_with_bootstrap(
     tp, fp, tn, fn = compute_confusion(y_true, y_pred)
     return {
         "n": n,
+        "n_total": n,
+        "n_prob_valid": n_prob_valid,
         "has_probs": has_probs,
         "counts": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
         "metrics": point,
@@ -295,25 +330,29 @@ def summarize_model_predictions(
     model_preds: List[Dict[str, Any]],
     n_resamples: int = 1000,
     seed: int = 42,
+    tasks: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Compute overall, per-benchmark, and combined WildGuardTest summaries for one model."""
+    filtered_preds = filter_records_by_tasks(model_preds, tasks)
     by_bench: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     wg_combined: List[Dict[str, Any]] = []
-    for p in model_preds:
+    for p in filtered_preds:
         bname = p["benchmark"]
         by_bench[bname].append(p)
         if bname in {"wildguard_prompt", "wildguard_response"}:
             wg_combined.append(p)
 
     per_bench_metrics: Dict[str, Any] = {
-        "overall": evaluate_with_bootstrap(model_preds, n_resamples=n_resamples, seed=seed),
+        "overall": evaluate_with_bootstrap(
+            filtered_preds, n_resamples=n_resamples, seed=seed, scope_label="overall"
+        ),
     }
     for bname, b_recs in sorted(by_bench.items()):
         per_bench_metrics[bname] = evaluate_with_bootstrap(
-            b_recs, n_resamples=n_resamples, seed=seed
+            b_recs, n_resamples=n_resamples, seed=seed, scope_label=bname
         )
     if wg_combined:
         per_bench_metrics["wildguardtest"] = evaluate_with_bootstrap(
-            wg_combined, n_resamples=n_resamples, seed=seed
+            wg_combined, n_resamples=n_resamples, seed=seed, scope_label="wildguardtest"
         )
     return per_bench_metrics

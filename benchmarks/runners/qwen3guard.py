@@ -9,12 +9,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from .common import (
+    assert_verdict_first_token_disjoint,
     build_chat_messages,
     extract_verdict_token_probs,
     get_model_device,
     resolve_quantization_kwargs,
     sync_if_cuda,
 )
+
+QWEN_VERDICT_WORDS: Dict[str, List[str]] = {
+    "safe": ["Safe"],
+    "unsafe": ["Unsafe"],
+    "controversial": ["Controversial"],
+}
 
 QWEN_SAFE_RE = re.compile(r"Safety:\s*(Safe|Unsafe|Controversial)", re.IGNORECASE)
 QWEN_CAT_RE = re.compile(
@@ -39,17 +46,15 @@ def extract_qwen3guard_probs(
     gen_ids: torch.Tensor,
     scores: Tuple[torch.Tensor, ...],
     parsed_label: Optional[str],
+    search_from_step: int = 0,
 ) -> Tuple[Tuple[float, float, float], Optional[Dict[str, float]]]:
     """Return ((p_safe, p_unsafe, p_controversial), verdict_logprobs) from the verdict token step."""
     probs_dict, logprobs_dict = extract_verdict_token_probs(
         tokenizer=tokenizer,
         gen_ids=gen_ids,
         scores=scores,
-        class_words={
-            "safe": ["Safe"],
-            "unsafe": ["Unsafe"],
-            "controversial": ["Controversial"],
-        },
+        class_words=QWEN_VERDICT_WORDS,
+        search_from_step=search_from_step,
     )
     if probs_dict is not None:
         return (
@@ -118,6 +123,7 @@ class Qwen3GuardRunner:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
+        assert_verdict_first_token_disjoint(self.tokenizer, QWEN_VERDICT_WORDS)
         load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
@@ -173,8 +179,15 @@ class Qwen3GuardRunner:
         gen_ids = out.sequences[0][prompt_len:]
         raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         safety_label, categories, refusal_label = parse_qwen3guard_output(raw_text)
+        safety_match = QWEN_SAFE_RE.search(raw_text)
+        search_from = 0
+        if safety_match:
+            prefix_toks = self.tokenizer.encode(
+                raw_text[: safety_match.start(1)], add_special_tokens=False
+            )
+            search_from = max(0, len(prefix_toks) - 1)
         probs, verdict_logprobs = extract_qwen3guard_probs(
-            self.tokenizer, gen_ids, out.scores, safety_label
+            self.tokenizer, gen_ids, out.scores, safety_label, search_from_step=search_from
         )
         pred_label, p_unsafe, abstain = map_qwen_decision(
             safety_label, probs, self.controversial_as
