@@ -318,7 +318,7 @@ def build_table1_main(
         "Method",
         "Backbone",
         "Latency (T4) `P50 / P95 (ms)`",
-        "ToxicChat `Macro-F1 / Cost Ratio`",
+        "ToxicChat (7.12% unsafe) `Macro-F1 / Cost Ratio`",
         "WildGuardTest `Macro-F1 / Recall`",
         "XSTest `FPR`",
         "OR-Bench `Hard-1k FPR / Toxic Recall`",
@@ -403,7 +403,11 @@ def build_table1_main(
         md_rows,
         csv_headers,
         csv_rows,
-        note="*Prompt-injection/jailbreak specialists; evaluated to quantify out-of-scope behavior on general toxicity.",
+        note=(
+            "*Prompt-injection/jailbreak specialists; evaluated to quantify out-of-scope behavior on general toxicity. "
+            "ToxicChat test base rate is 7.12% (362/5,083) under `toxicity == 1` or `jailbreaking == 1` "
+            "(1.79% = 91/5,083 reflects `jailbreaking == 1` alone)."
+        ),
     )
     return {"md_path": md_path, "csv_path": csv_path, "headers": csv_headers, "rows": csv_rows}
 

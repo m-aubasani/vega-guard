@@ -2,9 +2,11 @@
 """Post-hoc temperature scaling + split-conformal calibration (`calibrate()`) for Vega heads.
 
 Reads trained checkpoints from `checkpoints/<model_key>/`, runs `vegaml.calibrate()` on
-a realistic base-rate calibration split (~1.79% unsafe by default, strictly disjoint from
-training and `data/public_safety_bench.jsonl`), and writes `calibration_config.json` with
-fitted temperature `T`, split-conformal quantile `q_hat`, and ECE before/after.
+a realistic base-rate calibration split (default `--cal-unsafe-rate auto`, matching the
+empirical ToxicChat train rate ~7.56% under `toxicity == 1 or jailbreaking == 1`, strictly
+disjoint from training and `data/public_safety_bench.jsonl`), and writes
+`calibration_config.json` with fitted temperature `T`, split-conformal quantile `q_hat`,
+and ECE before/after.
 """
 
 from __future__ import annotations
@@ -23,28 +25,26 @@ try:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        get_or_build_splits,
         inspect_vegaml_api,
-        load_disjoint_train_and_cal_splits,
         load_json,
-        load_split_cache,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
+        summarize_split_counts,
     )
 except ImportError:
     from common import (
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        get_or_build_splits,
         inspect_vegaml_api,
-        load_disjoint_train_and_cal_splits,
         load_json,
-        load_split_cache,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
+        summarize_split_counts,
     )
 
 
@@ -181,9 +181,11 @@ def calibrate_one_vega_target(
     questions = _safety_questions()
     cal_examples = _to_vegaml_examples(cal_records)
 
+    cal_stats = summarize_split_counts(cal_records)
     print(
-        f"\n=== Calibrating Vega Head: {spec.model_key} on {len(cal_records)} samples "
-        f"(unsafe_rate={sum(r['label'] for r in cal_records)/max(1,len(cal_records)):.4%}, alpha={args.alpha}) ==="
+        f"\n=== Calibrating Vega Head: {spec.model_key} on D_cal={cal_stats['total']} "
+        f"(safe={cal_stats['safe']}, unsafe={cal_stats['unsafe']}, "
+        f"unsafe_rate={cal_stats['unsafe_rate']:.2%}, alpha={args.alpha}) ==="
     )
 
     vegaml_report: Optional[Dict[str, Any]] = None
@@ -248,6 +250,8 @@ def calibrate_one_vega_target(
         "backbone_id": args.backbone or vega_meta.get("backbone_id", spec.backbone_id),
         "layer_ratio": vega_meta.get("layer_ratio", args.layer_ratio),
         "n_cal_samples": len(cal_records),
+        "n_cal_safe": cal_stats["safe"],
+        "n_cal_unsafe": cal_stats["unsafe"],
         "cal_unsafe_rate": float(np.mean(y_cal)) if len(y_cal) else 0.0,
         "calibration_source": calibration_source,
         "native_calibrated": native_calibrated,
@@ -336,23 +340,7 @@ def main() -> None:
         include_optional=args.include_optional,
     )
 
-    split_cache_dir = args.output_dir / "_splits"
-    cached = load_split_cache(split_cache_dir)
-    if cached is not None:
-        _, cal_records = cached
-        print(f"[calibrate_vega] Reusing cached calibration split ({len(cal_records)} samples)")
-    else:
-        train_records, cal_records = load_disjoint_train_and_cal_splits(
-            eval_jsonl=args.eval_data,
-            token=args.hf_token,
-            train_max_samples=args.train_max_samples,
-            cal_max_samples=args.cal_max_samples,
-            cal_unsafe_rate=args.cal_unsafe_rate,
-            seed=args.seed,
-            include_response_harm=args.include_response_harm,
-            custom_jsonl=args.custom_train_jsonl,
-        )
-        save_split_cache(split_cache_dir, train_records, cal_records)
+    _, cal_records = get_or_build_splits(args, "calibrate_vega")
 
     for spec in targets:
         calibrate_one_vega_target(spec, cal_records, args)

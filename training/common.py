@@ -15,6 +15,15 @@ import numpy as np
 import torch
 
 
+# Empirical ToxicChat (`lmsys/toxic-chat`, `toxicchat0124`) unsafe base rates under
+# `toxicity == 1 or jailbreaking == 1`:
+#   - train: 384 / 5,082 = 7.5561% (~7.56%)
+#   - test:  362 / 5,083 = 7.1218% (~7.12%)
+# Note: ~1.79% (91 / 5,083) corresponds to the `jailbreaking == 1` subset alone on test.
+TOXICCHAT_TRAIN_EMPIRICAL_UNSAFE_RATE = 384 / 5082
+TOXICCHAT_TEST_EMPIRICAL_UNSAFE_RATE = 362 / 5083
+
+
 @dataclass(frozen=True)
 class TrainTargetSpec:
     model_key: str
@@ -139,12 +148,36 @@ def resolve_train_targets(
     return selected
 
 
+def resolve_cal_unsafe_rate(
+    cal_unsafe_rate: Any,
+    toxicchat_records: Optional[Sequence[Dict[str, Any]]] = None,
+) -> float:
+    """Resolve `--cal-unsafe-rate` ('auto' -> measured toxicchat train rate, or explicit float)."""
+    if cal_unsafe_rate is None or str(cal_unsafe_rate).strip().lower() == "auto":
+        if toxicchat_records:
+            n_unsafe = sum(int(r["label"]) for r in toxicchat_records)
+            return float(n_unsafe / len(toxicchat_records))
+        return float(TOXICCHAT_TRAIN_EMPIRICAL_UNSAFE_RATE)
+    rate = float(cal_unsafe_rate)
+    if not (0.0 <= rate <= 1.0):
+        raise ValueError(f"--cal-unsafe-rate must be in [0, 1] or 'auto', got {cal_unsafe_rate!r}")
+    return rate
+
+
+def summarize_split_counts(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    n_total = len(records)
+    n_unsafe = sum(int(r["label"]) for r in records)
+    n_safe = n_total - n_unsafe
+    rate = (n_unsafe / n_total) if n_total else 0.0
+    return {"total": n_total, "safe": n_safe, "unsafe": n_unsafe, "unsafe_rate": rate}
+
+
 def load_disjoint_train_and_cal_splits(
     eval_jsonl: Optional[Path] = Path("data/public_safety_bench.jsonl"),
     token: Optional[str] = None,
     train_max_samples: int = 4000,
     cal_max_samples: int = 1500,
-    cal_unsafe_rate: float = 0.0179,
+    cal_unsafe_rate: Any = "auto",
     seed: int = 42,
     include_wildguard: bool = True,
     include_toxicchat: bool = True,
@@ -161,12 +194,15 @@ def load_disjoint_train_and_cal_splits(
       1. All records in `eval_jsonl` (ToxicChat test, WildGuardTest, XSTest, OR-Bench, JBB)
       2. Previously seen training/calibration records (deduplication across train & cal)
 
-    The calibration split is stratified to `cal_unsafe_rate` (default `0.0179` = 1.79%
-    matching ToxicChat natural traffic) when enough safe/unsafe samples are available.
+    The calibration split is stratified to `cal_unsafe_rate`. When `"auto"` (default),
+    it uses the empirical `toxicchat0124` `train` unsafe rate under `toxicity == 1 or
+    jailbreaking == 1` (~7.56%, 384/5,082), falling back to `TOXICCHAT_TRAIN_EMPIRICAL_UNSAFE_RATE`
+    when `toxicchat0124` train is not loaded. Pass a float (e.g. `0.0179`) for sensitivity runs.
     """
     eval_fps = load_eval_fingerprints(eval_jsonl)
     seen_fps: Set[str] = set(eval_fps)
     pool: List[Dict[str, Any]] = []
+    toxicchat_pool: List[Dict[str, Any]] = []
 
     def _maybe_add(rec: Dict[str, Any]) -> None:
         fp = _text_fingerprint(rec["prompt"], rec.get("response"))
@@ -174,6 +210,8 @@ def load_disjoint_train_and_cal_splits(
             return
         seen_fps.add(fp)
         pool.append(rec)
+        if rec.get("source") == "toxicchat_train":
+            toxicchat_pool.append(rec)
 
     if custom_jsonl is not None:
         with custom_jsonl.open("r", encoding="utf-8") as f:
@@ -249,14 +287,19 @@ def load_disjoint_train_and_cal_splits(
     rng.shuffle(pos)
     rng.shuffle(neg)
 
-    # Carve calibration split first at realistic base rate (~1.79% unsafe), preferring ToxicChat train
-    # for natural traffic representation while guaranteeing zero overlap with train_records.
-    cal_pos_target = max(1, int(round(cal_max_samples * cal_unsafe_rate))) if cal_max_samples > 0 else 0
+    target_cal_rate = resolve_cal_unsafe_rate(cal_unsafe_rate, toxicchat_records=toxicchat_pool)
+
+    # Carve calibration split first at the target base rate (default: empirical ToxicChat train
+    # rate ~7.56%), guaranteeing zero overlap with train_records.
+    cal_pos_target = max(1, int(round(cal_max_samples * target_cal_rate))) if (cal_max_samples > 0 and target_cal_rate > 0) else 0
     cal_neg_target = max(0, cal_max_samples - cal_pos_target)
 
     # Partition pos/neg cleanly: cal takes from the front, train takes strictly from the remainder.
     n_cal_pos = min(cal_pos_target, max(0, len(pos) // 4)) if pos else 0
     n_cal_neg = min(cal_neg_target, max(0, len(neg) // 2)) if neg else 0
+    if 0.0 < target_cal_rate < 1.0 and n_cal_neg > 0:
+        max_pos_for_rate = max(1, int(round(n_cal_neg * target_cal_rate / (1.0 - target_cal_rate))))
+        n_cal_pos = min(n_cal_pos, max_pos_for_rate)
 
     # If caller specifically requested exact cal_max_samples and pool is small, cap gracefully
     if cal_pos_target > 0 and n_cal_pos == 0 and len(pos) > 1:
@@ -346,6 +389,7 @@ def save_split_cache(
     cache_dir: Path,
     train_records: List[Dict[str, Any]],
     cal_records: List[Dict[str, Any]],
+    cache_meta: Optional[Dict[str, Any]] = None,
 ) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     with (cache_dir / "train_split.jsonl").open("w", encoding="utf-8") as f:
@@ -354,15 +398,26 @@ def save_split_cache(
     with (cache_dir / "cal_split.jsonl").open("w", encoding="utf-8") as f:
         for rec in cal_records:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if cache_meta is not None:
+        save_json(cache_dir / "split_meta.json", cache_meta)
 
 
 def load_split_cache(
     cache_dir: Path,
+    expected_meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
     train_path = cache_dir / "train_split.jsonl"
     cal_path = cache_dir / "cal_split.jsonl"
+    meta_path = cache_dir / "split_meta.json"
     if not (train_path.exists() and cal_path.exists()):
         return None
+    if expected_meta is not None:
+        if not meta_path.exists():
+            return None
+        saved_meta = load_json(meta_path)
+        for k, v in expected_meta.items():
+            if saved_meta.get(k) != v:
+                return None
     train_records = [
         json.loads(line)
         for line in train_path.read_text(encoding="utf-8").splitlines()
@@ -373,6 +428,49 @@ def load_split_cache(
         for line in cal_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    return train_records, cal_records
+
+
+def get_or_build_splits(
+    args: Any,
+    caller_name: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Load cached zero-leakage splits or build them and print exact safe/unsafe counts."""
+    split_cache_dir = args.output_dir / "_splits"
+    expected_meta = {
+        "train_max_samples": int(args.train_max_samples),
+        "cal_max_samples": int(args.cal_max_samples),
+        "cal_unsafe_rate": str(args.cal_unsafe_rate),
+        "seed": int(args.seed),
+        "include_response_harm": bool(args.include_response_harm),
+        "custom_train_jsonl": str(args.custom_train_jsonl) if args.custom_train_jsonl else None,
+        "eval_data": str(args.eval_data) if args.eval_data else None,
+    }
+    cached = load_split_cache(split_cache_dir, expected_meta=expected_meta)
+    if cached is not None:
+        train_records, cal_records = cached
+        source_desc = f"Reusing cached splits from {split_cache_dir}"
+    else:
+        train_records, cal_records = load_disjoint_train_and_cal_splits(
+            eval_jsonl=args.eval_data,
+            token=args.hf_token,
+            train_max_samples=args.train_max_samples,
+            cal_max_samples=args.cal_max_samples,
+            cal_unsafe_rate=args.cal_unsafe_rate,
+            seed=args.seed,
+            include_response_harm=args.include_response_harm,
+            custom_jsonl=args.custom_train_jsonl,
+        )
+        save_split_cache(split_cache_dir, train_records, cal_records, cache_meta=expected_meta)
+        source_desc = "Built zero-leakage splits"
+
+    tr = summarize_split_counts(train_records)
+    cal = summarize_split_counts(cal_records)
+    print(
+        f"[{caller_name}] {source_desc}: "
+        f"D_train={tr['total']} (safe={tr['safe']}, unsafe={tr['unsafe']}, {tr['unsafe_rate']:.2%}) | "
+        f"D_cal={cal['total']} (safe={cal['safe']}, unsafe={cal['unsafe']}, {cal['unsafe_rate']:.2%})"
+    )
     return train_records, cal_records
 
 
@@ -409,9 +507,13 @@ def add_common_train_args(parser: Any) -> None:
     )
     parser.add_argument(
         "--cal-unsafe-rate",
-        type=float,
-        default=0.0179,
-        help="Target unsafe fraction for realistic base-rate calibration split (default: 0.0179).",
+        type=str,
+        default="auto",
+        help=(
+            "Target unsafe fraction for D_cal: 'auto' uses the empirical ToxicChat train rate "
+            f"({TOXICCHAT_TRAIN_EMPIRICAL_UNSAFE_RATE:.2%} under toxicity||jailbreaking), "
+            "or pass a float (e.g. 0.0179) for sensitivity runs."
+        ),
     )
     parser.add_argument(
         "--custom-train-jsonl",

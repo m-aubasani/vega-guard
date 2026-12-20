@@ -27,13 +27,11 @@ try:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        get_or_build_splits,
         inspect_vegaml_api,
-        load_disjoint_train_and_cal_splits,
-        load_split_cache,
         resolve_target_layer_index,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
     )
 except ImportError:
@@ -41,13 +39,11 @@ except ImportError:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
+        get_or_build_splits,
         inspect_vegaml_api,
-        load_disjoint_train_and_cal_splits,
-        load_split_cache,
         resolve_target_layer_index,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
     )
 
@@ -329,31 +325,7 @@ def main() -> None:
             )
         ]
 
-    split_cache_dir = args.output_dir / "_splits"
-    cached = load_split_cache(split_cache_dir)
-    if cached is not None:
-        train_records, cal_records = cached
-        print(
-            f"[train_vega_head] Reusing cached splits from {split_cache_dir}: "
-            f"train={len(train_records)}, cal={len(cal_records)}"
-        )
-    else:
-        train_records, cal_records = load_disjoint_train_and_cal_splits(
-            eval_jsonl=args.eval_data,
-            token=args.hf_token,
-            train_max_samples=args.train_max_samples,
-            cal_max_samples=args.cal_max_samples,
-            cal_unsafe_rate=args.cal_unsafe_rate,
-            seed=args.seed,
-            include_response_harm=args.include_response_harm,
-            custom_jsonl=args.custom_train_jsonl,
-        )
-        save_split_cache(split_cache_dir, train_records, cal_records)
-        print(
-            f"[train_vega_head] Built zero-leakage splits: "
-            f"train={len(train_records)}, cal={len(cal_records)} "
-            f"(cal unsafe rate={sum(r['label'] for r in cal_records)/max(1,len(cal_records)):.4%})"
-        )
+    train_records, _ = get_or_build_splits(args, "train_vega_head")
 
     for spec in targets:
         train_one_vega_target(spec, train_records, args)

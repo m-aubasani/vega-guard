@@ -51,16 +51,16 @@ python benchmarks/bench_autoregressive_guards.py --phase 2 --resume
 ```
 
 ### Phases 3–4: Train & Calibrate (`training/`) → Evaluate (`benchmarks/`)
-Zero-leakage splits (`wildguardtrain` + `toxicchat0124` train, deduplicated against `data/public_safety_bench.jsonl`) with a 1.79% unsafe calibration split:
+Zero-leakage splits (`wildguardtrain` + `toxicchat0124` train, deduplicated against `data/public_safety_bench.jsonl`) with an empirical ToxicChat base-rate calibration split (`--cal-unsafe-rate auto`, ~7.56% under `toxicity == 1 or jailbreaking == 1` on `toxicchat0124` train; pass e.g. `0.0179` for jailbreaking-only sensitivity runs):
 ```bash
 # Phase 3 (0.6B readers): train -> calibrate -> evaluate
 python -m training.train_vega_head --phase 3 --layer-ratio 0.85 --output-dir checkpoints --resume
-python -m training.calibrate_vega --phase 3 --cal-unsafe-rate 0.0179 --output-dir checkpoints --resume
+python -m training.calibrate_vega --phase 3 --cal-unsafe-rate auto --output-dir checkpoints --resume
 python benchmarks/bench_autoregressive_guards.py --phase 3 --checkpoint-dir checkpoints --resume
 
 # Phase 4 (4B–7B readers): train Vega + linear probes -> calibrate -> evaluate (add `--include-optional` for SIREN/Nemotron)
 python -m training.train_vega_head --phase 4 --layer-ratio 0.85 --output-dir checkpoints --resume
-python -m training.calibrate_vega --phase 4 --cal-unsafe-rate 0.0179 --output-dir checkpoints --resume
+python -m training.calibrate_vega --phase 4 --cal-unsafe-rate auto --output-dir checkpoints --resume
 python -m training.train_linear_probe --phase 4 --layer-ratio 0.85 --output-dir checkpoints --resume
 python benchmarks/bench_autoregressive_guards.py --phase 4 --checkpoint-dir checkpoints --resume
 ```

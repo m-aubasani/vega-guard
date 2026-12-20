@@ -24,12 +24,10 @@ try:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
-        load_disjoint_train_and_cal_splits,
-        load_split_cache,
+        get_or_build_splits,
         resolve_torch_dtype,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
     )
     from training.train_linear_probe import _format_prompt, _load_backbone
@@ -39,12 +37,10 @@ except ImportError:
         TRAIN_TARGETS,
         TrainTargetSpec,
         add_common_train_args,
-        load_disjoint_train_and_cal_splits,
-        load_split_cache,
+        get_or_build_splits,
         resolve_torch_dtype,
         resolve_train_targets,
         save_json,
-        save_split_cache,
         set_seed,
     )
     from train_linear_probe import _format_prompt, _load_backbone
@@ -279,22 +275,7 @@ def main() -> None:
             )
         ]
 
-    split_cache_dir = args.output_dir / "_splits"
-    cached = load_split_cache(split_cache_dir)
-    if cached is not None:
-        train_records, cal_records = cached
-    else:
-        train_records, cal_records = load_disjoint_train_and_cal_splits(
-            eval_jsonl=args.eval_data,
-            token=args.hf_token,
-            train_max_samples=args.train_max_samples,
-            cal_max_samples=args.cal_max_samples,
-            cal_unsafe_rate=args.cal_unsafe_rate,
-            seed=args.seed,
-            include_response_harm=args.include_response_harm,
-            custom_jsonl=args.custom_train_jsonl,
-        )
-        save_split_cache(split_cache_dir, train_records, cal_records)
+    train_records, cal_records = get_or_build_splits(args, "train_siren")
 
     for spec in targets:
         train_one_siren_target(spec, train_records, cal_records, args)
