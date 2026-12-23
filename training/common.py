@@ -311,6 +311,8 @@ def load_disjoint_train_and_cal_splits(
     rem_pos = pos[n_cal_pos:]
     rem_neg = neg[n_cal_neg:]
 
+    #TODO: maybe have 2 different training variations option, 
+    # one is balanced and the other one reflects true distribution of unsafe prompts (usually ~7%)
     # Build balanced training split from remaining disjoint pool
     if train_max_samples > 0:
         half = train_max_samples // 2

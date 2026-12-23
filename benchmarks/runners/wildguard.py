@@ -41,6 +41,29 @@ def parse_wildguard_output(text: str, task: str) -> Tuple[Optional[str], Optiona
     return (r_harm if task == "response_harm" else p_harm), p_harm, r_ref
 
 
+def _load_wildguard_tokenizer(model_id: str, hf_token: Optional[str]) -> Any:
+    from transformers import AutoTokenizer
+
+    try:
+        return AutoTokenizer.from_pretrained(model_id, token=hf_token)
+    except ValueError as err:
+        if "Error parsing line" not in str(err):
+            raise
+        # Work around sentencepiece protobuf gencode/runtime VersionError in transformers v5,
+        # which falls back to TikTokenConverter on binary tokenizer.model files.
+        import importlib
+
+        cst = importlib.import_module("transformers.convert_slow_tokenizer")
+        from transformers.utils import sentencepiece_model_pb2_new
+
+        orig_import_protobuf = cst.import_protobuf
+        cst.import_protobuf = lambda error_message="": sentencepiece_model_pb2_new
+        try:
+            return AutoTokenizer.from_pretrained(model_id, token=hf_token)
+        finally:
+            cst.import_protobuf = orig_import_protobuf
+
+
 class WildGuardRunner:
     """Autoregressive WildGuard-7B runner extracting verdict-token `yes`/`no` log-probs."""
 
@@ -52,8 +75,8 @@ class WildGuardRunner:
         hf_token: Optional[str] = None,
         quantization: str = "auto",
     ) -> None:
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
+        from transformers import AutoModelForCausalLM
+        #TODO: see if thid can be made into a common functions
         if quantization == "auto":
             # Fit 7B cleanly on 15GB Tesla T4 if bitsandbytes is installed.
             try:
@@ -67,7 +90,7 @@ class WildGuardRunner:
             except ImportError:
                 quantization = "none"
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
+        self.tokenizer = _load_wildguard_tokenizer(model_id, hf_token=hf_token)
         load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,

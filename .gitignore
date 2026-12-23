@@ -14,7 +14,7 @@ __pycache__/
 
 # Generated benchmark & training artifacts
 data/
-results/
+results*/
 checkpoints/
 
 # Environment / logs

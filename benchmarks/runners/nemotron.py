@@ -106,9 +106,11 @@ class NemotronSafetyGuardRunner:
             try:
                 import bitsandbytes  # noqa: F401
 
-                if torch.cuda.is_available():
+                if torch.cuda.is_available(): 
                     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                    quantization = "4bit" if vram_gb <= 18.0 else "none"
+                    quantization = "4bit" if vram_gb <= 18.0 else "none" 
+                    #TODO: make sure it checks for multiple GPUs before confirming this, 
+                    #also see if it is possible to add in an option for this instead of just being 4bit always
                 else:
                     quantization = "none"
             except ImportError:

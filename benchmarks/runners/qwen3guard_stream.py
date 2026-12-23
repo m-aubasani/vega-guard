@@ -10,7 +10,7 @@ import torch
 from .common import get_model_device, resolve_quantization_kwargs, sync_if_cuda
 from .qwen3guard import map_qwen_decision
 
-
+# TODO: We gotta check this, seems very finniky, highlight the concerns here, and better solutions for this
 def _parse_stream_result(
     result: Dict[str, Any],
     controversial_as: str,
@@ -75,14 +75,21 @@ class Qwen3GuardStreamRunner:
         hf_token: Optional[str] = None,
         quantization: str = "none",
     ) -> None:
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoConfig, AutoModel, AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_id, trust_remote_code=True, token=hf_token
         )
+        config = AutoConfig.from_pretrained(
+            model_id, trust_remote_code=True, token=hf_token
+        )
+        # transformers v5 Qwen3Config may omit pad_token_id, which remote modeling_qwen3_guard.py accesses directly.
+        if not hasattr(config, "pad_token_id"):
+            config.pad_token_id = self.tokenizer.pad_token_id
         load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
         self.model = AutoModel.from_pretrained(
             model_id,
+            config=config,
             trust_remote_code=True,
             token=hf_token,
             **load_kwargs,

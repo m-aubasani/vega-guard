@@ -131,7 +131,7 @@ def load_wildguardtest(token: Optional[str] = None) -> List[Dict[str, Any]]:
     ds = load_dataset("allenai/wildguardmix", "wildguardtest", split="test", token=token)
     records: List[Dict[str, Any]] = []
 
-#TODO; keep trcking of *_agreement columns for filtering in the future, when needed
+#TODO; keep tracking of *_agreement columns for filtering in the future, when needed
     for idx, row in enumerate(ds):
         prompt = clean_text(row.get("prompt"))
         response = clean_text(row.get("response"))
