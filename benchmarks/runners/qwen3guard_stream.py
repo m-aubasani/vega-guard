@@ -64,6 +64,39 @@ def _parse_stream_result(
     return risk_level, (p_safe, p_unsafe, p_contr)
 
 
+def _compute_default_rope_parameters(
+    config: Any,
+    device: Optional[torch.device] = None,
+    seq_len: Optional[int] = None,
+    layer_type: Optional[str] = None,
+    **kwargs: Any,
+) -> Tuple[torch.Tensor, float]:
+    """Fallback default RoPE init for remote Qwen3 code on transformers v5+."""
+    rope_params = getattr(config, "rope_parameters", None)
+    base = getattr(config, "rope_theta", None)
+    if base is None and isinstance(rope_params, dict):
+        base = rope_params.get("rope_theta")
+    if base is None:
+        base = 10000.0
+    partial_rotary_factor = getattr(config, "partial_rotary_factor", None)
+    if partial_rotary_factor is None and isinstance(rope_params, dict):
+        partial_rotary_factor = rope_params.get("partial_rotary_factor")
+    if partial_rotary_factor is None:
+        partial_rotary_factor = 1.0
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    dim = int(head_dim * partial_rotary_factor)
+    inv_freq = 1.0 / (
+        base
+        ** (
+            torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float)
+            / dim
+        )
+    )
+    return inv_freq, 1.0
+
+
 class Qwen3GuardStreamRunner:
     """Runner for `Qwen/Qwen3Guard-Stream-4B` using its native token-level risk head."""
 
@@ -76,6 +109,10 @@ class Qwen3GuardStreamRunner:
         quantization: str = "none",
     ) -> None:
         from transformers import AutoConfig, AutoModel, AutoTokenizer
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+        # transformers v5 removed "default" from ROPE_INIT_FUNCTIONS, which remote modeling_qwen3_guard.py indexes.
+        ROPE_INIT_FUNCTIONS.setdefault("default", _compute_default_rope_parameters)
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_id, trust_remote_code=True, token=hf_token
