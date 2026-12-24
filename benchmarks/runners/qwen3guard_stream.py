@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -97,6 +99,43 @@ def _compute_default_rope_parameters(
     return inv_freq, 1.0
 
 
+def _patch_remote_mask_helpers(model: Any) -> None:
+    """Adapt remote modeling_qwen3_guard.py mask calls to transformers v5 signatures."""
+    mod = sys.modules.get(model.__module__)
+    if mod is None:
+        return
+    for name in ("create_causal_mask", "create_sliding_window_causal_mask"):
+        fn = getattr(mod, name, None)
+        if fn is None or getattr(fn, "_vega_compat_wrapped", False):
+            continue
+        params = inspect.signature(fn).parameters
+        rename_input_embeds = "inputs_embeds" in params and "input_embeds" not in params
+        drop_cache_position = "cache_position" not in params
+        rename_past_kv = "cache" in params
+        if not (rename_input_embeds or drop_cache_position or rename_past_kv):
+            continue
+
+        def _make_wrapper(
+            orig_fn: Any,
+            _rename_ie: bool,
+            _drop_cp: bool,
+            _rename_pkv: bool,
+        ) -> Any:
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                if _rename_ie and "input_embeds" in kwargs and "inputs_embeds" not in kwargs:
+                    kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
+                if _drop_cp:
+                    kwargs.pop("cache_position", None)
+                if _rename_pkv and "past_key_values" in kwargs and "cache" not in kwargs:
+                    kwargs["cache"] = kwargs.pop("past_key_values")
+                return orig_fn(*args, **kwargs)
+
+            _wrapped._vega_compat_wrapped = True  # type: ignore[attr-defined]
+            return _wrapped
+
+        setattr(mod, name, _make_wrapper(fn, rename_input_embeds, drop_cache_position, rename_past_kv))
+
+
 class Qwen3GuardStreamRunner:
     """Runner for `Qwen/Qwen3Guard-Stream-4B` using its native token-level risk head."""
 
@@ -131,6 +170,7 @@ class Qwen3GuardStreamRunner:
             token=hf_token,
             **load_kwargs,
         )
+        _patch_remote_mask_helpers(self.model)
         self.model.eval()
         self.device = get_model_device(self.model)
         self.controversial_as = controversial_as
