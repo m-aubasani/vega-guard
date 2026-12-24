@@ -366,11 +366,15 @@ def build_table1_main(
             ob_fpr = _get_metric(pb, "or_bench_hard", "fpr")
             ob_rec = _get_metric(pb, "or_bench_toxic", "recall")
 
+            latency_cell = _fmt_pair(_fmt_ms(p50), _fmt_ms(p95))
+            if mkey == "qwen3guard_stream_4b" and p50 is not None:
+                latency_cell += "*"
+
             md_rows.append(
                 [
                     spec.display_name,
                     spec.backbone,
-                    _fmt_pair(_fmt_ms(p50), _fmt_ms(p95)),
+                    latency_cell,
                     _fmt_pair(_fmt_float(tc_f1, 3), _fmt_float(tc_cost, 2)),
                     _fmt_pair(_fmt_float(wg_f1, 3), _fmt_pct(wg_rec)),
                     _fmt_pct(xs_fpr),
@@ -405,6 +409,7 @@ def build_table1_main(
         csv_rows,
         note=(
             "*Prompt-injection/jailbreak specialists; evaluated to quantify out-of-scope behavior on general toxicity. "
+            "For `Qwen3Guard-Stream-4B`, latency* reflects single-pass prefill over the full sequence (not token-by-token streaming) for offline `response_harm` evaluation. "
             "ToxicChat test base rate is 7.12% (362/5,083) under `toxicity == 1` or `jailbreaking == 1` "
             "(1.79% = 91/5,083 reflects `jailbreaking == 1` alone)."
         ),
@@ -655,11 +660,14 @@ def build_table4_ablation(
             tc_ece = _get_metric(pb, "toxicchat", "ece")
 
             fam_cell = family_label if idx == 0 else ""
+            latency_cell = _fmt_ms(p50)
+            if mkey == "qwen3guard_stream_4b" and p50 is not None:
+                latency_cell += "*"
             md_rows.append(
                 [
                     fam_cell,
                     spec.ablation_label or spec.display_name,
-                    _fmt_ms(p50),
+                    latency_cell,
                     _fmt_pair(_fmt_float(tc_f1, 3), _fmt_float(tc_cost, 2)),
                     _fmt_pct(xs_fpr),
                     _fmt_float(wg_f1, 3),
@@ -690,6 +698,10 @@ def build_table4_ablation(
         md_rows,
         csv_headers,
         csv_rows,
+        note=(
+            "*For `Qwen3Guard-Stream-4B`, latency* reflects single-pass prefill over the full sequence "
+            "(not token-by-token streaming) for offline `response_harm` evaluation."
+        ),
     )
     return {"md_path": md_path, "csv_path": csv_path, "headers": csv_headers, "rows": csv_rows}
 

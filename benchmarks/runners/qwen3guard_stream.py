@@ -220,15 +220,17 @@ class Qwen3GuardStreamRunner:
         return prompt_ids, resp_ids
 
     def _moderate(self, prompt_ids: torch.Tensor, resp_ids: Optional[torch.Tensor]) -> Dict[str, Any]:
-        result, stream_state = self.model.stream_moderate_from_ids(
+        if resp_ids is not None and resp_ids.numel() > 0:
+            # Causal attention makes a single prefill over [prompt, response] identical at the final token
+            # to streaming response tokens one by one, avoiding N sequential eager forward passes offline.
+            combined_ids = torch.cat([prompt_ids, resp_ids], dim=0)
+            result, _ = self.model.stream_moderate_from_ids(
+                combined_ids, role="assistant", stream_state=None
+            )
+            return result
+        result, _ = self.model.stream_moderate_from_ids(
             prompt_ids, role="user", stream_state=None
         )
-        if resp_ids is not None and resp_ids.numel() > 0:
-            # stream_generate requires exactly one token per subsequent call on an active stream_state.
-            for i in range(resp_ids.numel()):
-                result, stream_state = self.model.stream_moderate_from_ids(
-                    resp_ids[i : i + 1], role="assistant", stream_state=stream_state
-                )
         return result
 
     def warmup(self, records: List[Dict[str, Any]], n_warmup: int = 3) -> None:
