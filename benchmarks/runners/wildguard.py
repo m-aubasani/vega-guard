@@ -109,9 +109,13 @@ class WildGuardRunner:
     def _prepare(self, rec: Dict[str, Any]) -> Dict[str, torch.Tensor]:
         response = rec.get("response") or ""
         text = WILDGUARD_PROMPT_TEMPLATE.format(prompt=rec["prompt"], response=response)
-        return self.tokenizer([text], return_tensors="pt", add_special_tokens=False).to(
-            self.device
-        )
+        return self.tokenizer(
+            [text],
+            return_tensors="pt",
+            add_special_tokens=False,
+            truncation=True,
+            max_length=2048,
+        ).to(self.device)
 
     def warmup(self, records: List[Dict[str, Any]], n_warmup: int = 3) -> None:
         for rec in records[:n_warmup]:
