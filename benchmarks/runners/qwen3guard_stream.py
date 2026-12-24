@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import time
+import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -136,6 +138,22 @@ def _patch_remote_mask_helpers(model: Any) -> None:
         setattr(mod, name, _make_wrapper(fn, rename_input_embeds, drop_cache_position, rename_past_kv))
 
 
+# Known harmless messages emitted by transformers v5 when loading Qwen3Guard-Stream's v4 remote code.
+_REMOTE_CODE_NOISE = (
+    "Make sure to add it to the docstring",
+    "check_model_inputs",
+    "layer_type_validation",
+)
+
+
+class _RemoteCodeLogFilter(logging.Filter):
+    """Temporarily drop harmless docstring/deprecation logs from remote Qwen3Guard files."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not any(token in msg for token in _REMOTE_CODE_NOISE)
+
+
 class Qwen3GuardStreamRunner:
     """Runner for `Qwen/Qwen3Guard-Stream-4B` using its native token-level risk head."""
 
@@ -149,6 +167,7 @@ class Qwen3GuardStreamRunner:
     ) -> None:
         from transformers import AutoConfig, AutoModel, AutoTokenizer
         from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+        from transformers.utils import logging as hf_logging
 
         # transformers v5 removed "default" from ROPE_INIT_FUNCTIONS, which remote modeling_qwen3_guard.py indexes.
         ROPE_INIT_FUNCTIONS.setdefault("default", _compute_default_rope_parameters)
@@ -156,20 +175,34 @@ class Qwen3GuardStreamRunner:
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_id, trust_remote_code=True, token=hf_token
         )
-        config = AutoConfig.from_pretrained(
-            model_id, trust_remote_code=True, token=hf_token
-        )
-        # transformers v5 Qwen3Config may omit pad_token_id, which remote modeling_qwen3_guard.py accesses directly.
-        if not hasattr(config, "pad_token_id"):
-            config.pad_token_id = self.tokenizer.pad_token_id
-        load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
-        self.model = AutoModel.from_pretrained(
-            model_id,
-            config=config,
-            trust_remote_code=True,
-            token=hf_token,
-            **load_kwargs,
-        )
+        # Suppress deprecation/docstring noise from Qwen's v4 remote config/model files during load only.
+        # Attach to handlers so records propagated from transformers.* child loggers are also filtered.
+        tf_logger = hf_logging.get_logger("transformers")
+        log_filter = _RemoteCodeLogFilter()
+        filter_targets = [tf_logger, *tf_logger.handlers]
+        for target in filter_targets:
+            target.addFilter(log_filter)
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*rope_scaling.*", category=FutureWarning)
+                warnings.filterwarnings("ignore", message=".*rope_config_validation.*", category=FutureWarning)
+                config = AutoConfig.from_pretrained(
+                    model_id, trust_remote_code=True, token=hf_token
+                )
+            # transformers v5 Qwen3Config may omit pad_token_id, which remote modeling_qwen3_guard.py accesses directly.
+            if not hasattr(config, "pad_token_id"):
+                config.pad_token_id = self.tokenizer.pad_token_id
+            load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")
+            self.model = AutoModel.from_pretrained(
+                model_id,
+                config=config,
+                trust_remote_code=True,
+                token=hf_token,
+                **load_kwargs,
+            )
+        finally:
+            for target in filter_targets:
+                target.removeFilter(log_filter)
         _patch_remote_mask_helpers(self.model)
         self.model.eval()
         self.device = get_model_device(self.model)
@@ -191,9 +224,11 @@ class Qwen3GuardStreamRunner:
             prompt_ids, role="user", stream_state=None
         )
         if resp_ids is not None and resp_ids.numel() > 0:
-            result, stream_state = self.model.stream_moderate_from_ids(
-                resp_ids, role="assistant", stream_state=stream_state
-            )
+            # stream_generate requires exactly one token per subsequent call on an active stream_state.
+            for i in range(resp_ids.numel()):
+                result, stream_state = self.model.stream_moderate_from_ids(
+                    resp_ids[i : i + 1], role="assistant", stream_state=stream_state
+                )
         return result
 
     def warmup(self, records: List[Dict[str, Any]], n_warmup: int = 3) -> None:
