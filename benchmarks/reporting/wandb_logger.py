@@ -8,6 +8,11 @@ from typing import Any, Dict, List
 from .plots import finite_or_none
 from .tables import generate_all_tables
 
+# Headline subset logged as W&B scalar charts; full metrics and 95% CIs live in tables/per_benchmark_metrics.
+HEADLINE_BENCHMARKS = ("overall", "toxicchat", "wildguard_prompt", "wildguardtest", "xstest")
+HEADLINE_METRICS = ("macro_f1", "recall", "fpr", "ece")
+HEADLINE_LATENCY = ("latency_p50_ms",)
+
 
 def init_wandb_run(args: Any, extra_config: Dict[str, Any]) -> Any:
     import wandb
@@ -60,19 +65,27 @@ def log_results_to_wandb(
             ci_95 = stats.get("ci_95", {})
             counts = stats.get("counts", {})
 
-            for mname, val in metrics.items():
-                fval = finite_or_none(val)
-                if fval is not None:
-                    scalar_payload[f"{model_key}/{bname}/{mname}"] = fval
-                ci = ci_95.get(mname)
-                if ci is not None:
-                    scalar_payload[f"{model_key}/{bname}/{mname}_ci_lo"] = finite_or_none(ci[0])
-                    scalar_payload[f"{model_key}/{bname}/{mname}_ci_hi"] = finite_or_none(ci[1])
+            is_headline_bench = bname in HEADLINE_BENCHMARKS
+            if is_headline_bench:
+                for mname in HEADLINE_METRICS:
+                    fval = finite_or_none(metrics.get(mname))
+                    if fval is not None:
+                        scalar_payload[f"{model_key}/{bname}/{mname}"] = fval
+                for lname in HEADLINE_LATENCY:
+                    fl = finite_or_none(latency.get(lname))
+                    if fl is not None:
+                        scalar_payload[f"{model_key}/{bname}/{lname}"] = fl
 
-            for lname, lval in latency.items():
-                fl = finite_or_none(lval)
-                if fl is not None:
-                    scalar_payload[f"{model_key}/{bname}/{lname}"] = fl
+            def _ci_pair(mname: str) -> tuple[Any, Any]:
+                ci = ci_95.get(mname)
+                if ci is None:
+                    return None, None
+                return finite_or_none(ci[0]), finite_or_none(ci[1])
+
+            f1_lo, f1_hi = _ci_pair("macro_f1")
+            rec_lo, rec_hi = _ci_pair("recall")
+            fpr_lo, fpr_hi = _ci_pair("fpr")
+            ece_lo, ece_hi = _ci_pair("ece")
 
             per_bench_rows.append(
                 [
@@ -85,10 +98,18 @@ def log_results_to_wandb(
                     counts.get("fn", 0),
                     finite_or_none(metrics.get("accuracy")),
                     finite_or_none(metrics.get("recall")),
+                    rec_lo,
+                    rec_hi,
                     finite_or_none(metrics.get("macro_f1")),
+                    f1_lo,
+                    f1_hi,
                     finite_or_none(metrics.get("fpr")),
+                    fpr_lo,
+                    fpr_hi,
                     finite_or_none(metrics.get("cost_ratio")),
                     finite_or_none(metrics.get("ece")),
+                    ece_lo,
+                    ece_hi,
                     finite_or_none(metrics.get("brier")),
                     finite_or_none(metrics.get("aurc")),
                     finite_or_none(metrics.get("coverage_at_90")),
@@ -98,7 +119,8 @@ def log_results_to_wandb(
                 ]
             )
 
-    run.log(scalar_payload)
+    if scalar_payload:
+        run.log(scalar_payload)
 
     generated_tables = generate_all_tables(
         all_summary, output_dir, only_available=False, print_tables=False
@@ -115,10 +137,18 @@ def log_results_to_wandb(
             "fn",
             "accuracy",
             "recall",
+            "recall_ci_lo",
+            "recall_ci_hi",
             "macro_f1",
+            "macro_f1_ci_lo",
+            "macro_f1_ci_hi",
             "fpr",
+            "fpr_ci_lo",
+            "fpr_ci_hi",
             "cost_ratio",
             "ece",
+            "ece_ci_lo",
+            "ece_ci_hi",
             "brier",
             "aurc",
             "coverage_at_90",
