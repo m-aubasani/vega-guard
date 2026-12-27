@@ -120,6 +120,12 @@ def train_one_vega_target(
         if text:
             texts.append(text)
 
+    if args.attach_max_texts and len(texts) > args.attach_max_texts:
+        # Subsample evenly across the balanced training split so vegaml.attach() stays within
+        # Colab CPU RAM (~12.7 GB) while still receiving a diverse alignment corpus (1,000+ recommended).
+        step = len(texts) / float(args.attach_max_texts)
+        texts = [texts[int(i * step)] for i in range(args.attach_max_texts)]
+
     if len(texts) < 100:
         raise ValueError(
             f"vegaml.attach requires at least 100 non-empty texts (got {len(texts)}). "
@@ -239,6 +245,15 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.85,
         help="Target depth ratio metadata (default: 0.85; actual taps follow anchor universal_config).",
+    )
+    parser.add_argument(
+        "--attach-max-texts",
+        type=int,
+        default=2000,
+        help=(
+            "Max alignment texts passed to vegaml.attach() (default: 2000; 0 uses all D_train). "
+            "Caps CPU RAM during anchor/reader bank extraction on Colab."
+        ),
     )
     parser.add_argument(
         "--refine-steps",
