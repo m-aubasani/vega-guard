@@ -139,8 +139,9 @@ def train_one_siren_target(
         k = min(args.top_k_neurons, X_train.shape[1])
         selected_idx = np.argsort(-coef_abs)[:k]
     else:
-        #TODO: resolve this Bug: it selects the first nonzero features by index, not the features with the largest weights.
-        selected_idx = nonzero[: min(args.top_k_neurons, len(nonzero))]
+        # Select the top-k nonzero features by absolute L1 weight (not by index order).
+        k = min(args.top_k_neurons, len(nonzero))
+        selected_idx = nonzero[np.argsort(-coef_abs[nonzero])[:k]]
     selected_idx = np.sort(selected_idx)
 
     X_tr_sel = torch.tensor(X_train[:, selected_idx], dtype=torch.float32)

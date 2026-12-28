@@ -12,6 +12,7 @@ import torch
 from .common import (
     extract_verdict_token_probs,
     get_model_device,
+    resolve_auto_quantization,
     resolve_quantization_kwargs,
     sync_if_cuda,
 )
@@ -102,19 +103,7 @@ class NemotronSafetyGuardRunner:
     ) -> None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        if quantization == "auto":
-            try:
-                import bitsandbytes  # noqa: F401
-
-                if torch.cuda.is_available(): 
-                    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                    quantization = "4bit" if vram_gb <= 18.0 else "none" 
-                    #TODO: make sure it checks for multiple GPUs before confirming this, 
-                    #also see if it is possible to add in an option for this instead of just being 4bit always
-                else:
-                    quantization = "none"
-            except ImportError:
-                quantization = "none"
+        quantization = resolve_auto_quantization(quantization)
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
         load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")

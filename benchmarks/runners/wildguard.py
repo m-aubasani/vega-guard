@@ -11,6 +11,7 @@ import torch
 from .common import (
     extract_verdict_token_probs,
     get_model_device,
+    resolve_auto_quantization,
     resolve_quantization_kwargs,
     sync_if_cuda,
 )
@@ -76,19 +77,8 @@ class WildGuardRunner:
         quantization: str = "auto",
     ) -> None:
         from transformers import AutoModelForCausalLM
-        #TODO: see if thid can be made into a common functions
-        if quantization == "auto":
-            # Fit 7B cleanly on 15GB Tesla T4 if bitsandbytes is installed.
-            try:
-                import bitsandbytes  # noqa: F401
 
-                if torch.cuda.is_available():
-                    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                    quantization = "4bit" if vram_gb <= 18.0 else "none"
-                else:
-                    quantization = "none"
-            except ImportError:
-                quantization = "none"
+        quantization = resolve_auto_quantization(quantization)
 
         self.tokenizer = _load_wildguard_tokenizer(model_id, hf_token=hf_token)
         load_kwargs = resolve_quantization_kwargs(quantization, dtype=dtype, device_map="auto")

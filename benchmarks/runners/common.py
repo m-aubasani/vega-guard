@@ -36,6 +36,23 @@ def resolve_torch_dtype(dtype_arg: str) -> torch.dtype:
     return torch.float32
 
 
+def resolve_auto_quantization(quantization: str, min_unquantized_vram_gb: float = 18.0) -> str:
+    """Resolve `quantization='auto'` using total VRAM across all visible CUDA GPUs."""
+    if quantization != "auto":
+        return quantization
+    try:
+        import bitsandbytes  # noqa: F401
+    except ImportError:
+        return "none"
+    if not torch.cuda.is_available():
+        return "none"
+    total_vram_gb = sum(
+        torch.cuda.get_device_properties(i).total_memory / (1024**3)
+        for i in range(torch.cuda.device_count())
+    )
+    return "4bit" if total_vram_gb <= min_unquantized_vram_gb else "none"
+
+
 def resolve_quantization_kwargs(
     quantization: str,
     dtype: torch.dtype,
