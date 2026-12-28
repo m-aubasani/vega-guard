@@ -157,4 +157,5 @@ class VegaMLRunner:
             "abstain": abstain,
             "latency_ms": latency_ms,
             "raw_label": choice,
+            "prediction_set": ans.get("prediction_set"),
         }

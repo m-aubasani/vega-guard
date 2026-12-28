@@ -194,4 +194,5 @@ class NemotronSafetyGuardRunner:
             "abstain": target_label is None and logprobs_dict is None,
             "latency_ms": latency_ms,
             "raw_label": target_label,
+            "raw_output": raw_text,
         }

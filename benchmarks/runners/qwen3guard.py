@@ -203,6 +203,7 @@ class Qwen3GuardRunner:
             "abstain": abstain,
             "latency_ms": latency_ms,
             "raw_label": safety_label,
+            "raw_output": raw_text,
             "categories": categories,
             "refusal_label": refusal_label,
         }
