@@ -178,6 +178,7 @@ def load_disjoint_train_and_cal_splits(
     train_max_samples: int = 4000,
     cal_max_samples: int = 1500,
     cal_unsafe_rate: Any = "auto",
+    train_dist: str = "natural",
     seed: int = 42,
     include_wildguard: bool = True,
     include_toxicchat: bool = True,
@@ -311,16 +312,25 @@ def load_disjoint_train_and_cal_splits(
     rem_pos = pos[n_cal_pos:]
     rem_neg = neg[n_cal_neg:]
 
-    #TODO: maybe have 2 different training variations option, 
-    # one is balanced and the other one reflects true distribution of unsafe prompts (usually ~7%)
-    # Build balanced training split from remaining disjoint pool
+    # Build training split from remaining disjoint pool:
+    # "natural" matches target_cal_rate (~7.56% empirical unsafe rate); "balanced" uses 50/50.
+    if train_dist not in {"natural", "balanced"}:
+        raise ValueError(f"Unknown train_dist='{train_dist}'. Expected 'natural' or 'balanced'.")
     if train_max_samples > 0:
-        half = train_max_samples // 2
-        take_pos = rem_pos[:half]
-        take_neg = rem_neg[: train_max_samples - len(take_pos)]
-        if len(take_pos) + len(take_neg) < train_max_samples:
-            extra_pos = rem_pos[len(take_pos) : len(take_pos) + (train_max_samples - len(take_pos) - len(take_neg))]
-            take_pos = take_pos + extra_pos
+        if train_dist == "natural":
+            target_tr_pos = max(1, int(round(train_max_samples * target_cal_rate))) if target_cal_rate > 0 else 0
+            take_pos = rem_pos[:target_tr_pos]
+            take_neg = rem_neg[: train_max_samples - len(take_pos)]
+            if len(take_pos) + len(take_neg) < train_max_samples:
+                extra_pos = rem_pos[len(take_pos) : len(take_pos) + (train_max_samples - len(take_pos) - len(take_neg))]
+                take_pos = take_pos + extra_pos
+        else:
+            half = train_max_samples // 2
+            take_pos = rem_pos[:half]
+            take_neg = rem_neg[: train_max_samples - len(take_pos)]
+            if len(take_pos) + len(take_neg) < train_max_samples:
+                extra_pos = rem_pos[len(take_pos) : len(take_pos) + (train_max_samples - len(take_pos) - len(take_neg))]
+                take_pos = take_pos + extra_pos
         train_records = take_pos + take_neg
     else:
         train_records = rem_pos + rem_neg
@@ -443,6 +453,7 @@ def get_or_build_splits(
         "train_max_samples": int(args.train_max_samples),
         "cal_max_samples": int(args.cal_max_samples),
         "cal_unsafe_rate": str(args.cal_unsafe_rate),
+        "train_dist": str(getattr(args, "train_dist", "natural")),
         "seed": int(args.seed),
         "include_response_harm": bool(args.include_response_harm),
         "custom_train_jsonl": str(args.custom_train_jsonl) if args.custom_train_jsonl else None,
@@ -459,6 +470,7 @@ def get_or_build_splits(
             train_max_samples=args.train_max_samples,
             cal_max_samples=args.cal_max_samples,
             cal_unsafe_rate=args.cal_unsafe_rate,
+            train_dist=getattr(args, "train_dist", "natural"),
             seed=args.seed,
             include_response_harm=args.include_response_harm,
             custom_jsonl=args.custom_train_jsonl,
@@ -500,6 +512,12 @@ def add_common_train_args(parser: Any) -> None:
         type=int,
         default=4000,
         help="Max training samples drawn from wildguardtrain + toxicchat train (default: 4000).",
+    )
+    parser.add_argument(
+        "--train-dist",
+        choices=["natural", "balanced"],
+        default="natural",
+        help="Training split class distribution: 'natural' (~7% unsafe, default) or 'balanced' (50/50).",
     )
     parser.add_argument(
         "--cal-max-samples",

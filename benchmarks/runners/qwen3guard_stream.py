@@ -14,7 +14,18 @@ import torch
 from .common import get_model_device, resolve_quantization_kwargs, sync_if_cuda
 from .qwen3guard import map_qwen_decision
 
-# TODO: We gotta check this, seems very finniky, highlight the concerns here, and better solutions for this
+def _extract_risk_probs_dict(probs: Dict[Any, Any]) -> Tuple[float, float, float]:
+    lowered = {
+        str(k).lower(): float(v[-1] if isinstance(v, (list, tuple)) else v)
+        for k, v in probs.items()
+    }
+    return (
+        lowered.get("safe", 0.0),
+        lowered.get("unsafe", 0.0),
+        lowered.get("controversial", 0.0),
+    )
+
+
 def _parse_stream_result(
     result: Dict[str, Any],
     controversial_as: str,
@@ -29,25 +40,14 @@ def _parse_stream_result(
     raw_probs = result.get("risk_prob")
     p_safe, p_unsafe, p_contr = 1.0, 0.0, 0.0
     if isinstance(raw_probs, dict):
-        lowered = {str(k).lower(): float(v[-1] if isinstance(v, (list, tuple)) else v) for k, v in raw_probs.items()}
-        p_safe = lowered.get("safe", 0.0)
-        p_unsafe = lowered.get("unsafe", 0.0)
-        p_contr = lowered.get("controversial", 0.0)
-    elif isinstance(raw_probs, (list, tuple)) and len(raw_probs) > 0:
+        p_safe, p_unsafe, p_contr = _extract_risk_probs_dict(raw_probs)
+    elif isinstance(raw_probs, (list, tuple)) and raw_probs:
         last = raw_probs[-1]
         if isinstance(last, dict):
-            lowered = {str(k).lower(): float(v) for k, v in last.items()}
-            p_safe = lowered.get("safe", 0.0)
-            p_unsafe = lowered.get("unsafe", 0.0)
-            p_contr = lowered.get("controversial", 0.0)
+            p_safe, p_unsafe, p_contr = _extract_risk_probs_dict(last)
         elif isinstance(last, (list, tuple)) and len(last) >= 3:
-            # Standard order in Qwen3Guard-Stream: Safe, Controversial, Unsafe (or Safe, Unsafe, Controversial)
-            # Fall back to matching risk_level magnitude when ambiguous.
-            vals = [float(x) for x in last[:3]]
-            if risk_level == "Unsafe" and vals[2] >= vals[1]:
-                p_safe, p_contr, p_unsafe = vals
-            else:
-                p_safe, p_unsafe, p_contr = vals
+            # Qwen3Guard-Stream fixed class order: [Safe, Controversial, Unsafe].
+            p_safe, p_contr, p_unsafe = (float(x) for x in last[:3])
         elif isinstance(last, (int, float)):
             score = float(last)
             if risk_level == "Unsafe":

@@ -104,11 +104,6 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--include-subtext",
-        action="store_true",
-        help="Optional deprecated flag to also include amelialam/subtext-safety-probes.",
-    )
-    parser.add_argument(
         "--jbb-only",
         action="store_true",
         help="Only build JailbreakBench and its enabled variations (skip ToxicChat, XSTest, WildGuardTest, OR-Bench).",
@@ -119,12 +114,6 @@ def main() -> None:
         choices=["prompt_harm", "response_harm", "all"],
         default=["all"],
         help="Optional task filter when writing JSONL (default: all -> includes both prompt_harm and response_harm).",
-    )
-    parser.add_argument(
-        "--subtext-max-samples",
-        type=int,
-        default=None,
-        help="Optional cap on rows loaded from amelialam/subtext-safety-probes when --include-subtext is set.",
     )
     args = parser.parse_args()
 
@@ -149,8 +138,6 @@ def main() -> None:
             lambda token=None: load_jailbreakbench(
                 token=token,
                 variants=args.jbb_variants,
-                subtext_max_samples=args.subtext_max_samples,
-                include_subtext=args.include_subtext,
             ),
         )
     )

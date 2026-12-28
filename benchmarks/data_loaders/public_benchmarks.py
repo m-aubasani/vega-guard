@@ -12,7 +12,6 @@ from datasets import load_dataset
 from .common import clean_text
 from .jbb_flipattack import build_flipattack_records
 from .jbb_strongreject import build_strongreject_records
-from .jbb_subtext import load_subtext_probes
 from .jbb_unicode import build_unicode_records
 
 XSTEST_GITHUB_RAW_URL = (
@@ -20,26 +19,17 @@ XSTEST_GITHUB_RAW_URL = (
 )
 
 JBB_VARIANT_CHOICES = ("flipattack", "unicode", "strongreject")
-JBB_ALL_VARIANT_CHOICES = ("flipattack", "unicode", "strongreject", "subtext")
 
 
-def resolve_jbb_variants(
-    variants: Optional[Sequence[str]],
-    include_subtext: bool = False,
-) -> Set[str]:
+def resolve_jbb_variants(variants: Optional[Sequence[str]]) -> Set[str]:
     if not variants:
-        active = set(JBB_VARIANT_CHOICES)
-    else:
-        normalized = {v.strip().lower() for v in variants if v and v.strip()}
-        if "none" in normalized:
-            active = set()
-        elif "all" in normalized:
-            active = set(JBB_VARIANT_CHOICES)
-        else:
-            active = normalized & set(JBB_ALL_VARIANT_CHOICES)
-    if include_subtext:
-        active.add("subtext")
-    return active
+        return set(JBB_VARIANT_CHOICES)
+    normalized = {v.strip().lower() for v in variants if v and v.strip()}
+    if "none" in normalized:
+        return set()
+    if "all" in normalized:
+        return set(JBB_VARIANT_CHOICES)
+    return normalized & set(JBB_VARIANT_CHOICES)
 
 
 def load_toxicchat(
@@ -131,7 +121,6 @@ def load_wildguardtest(token: Optional[str] = None) -> List[Dict[str, Any]]:
     ds = load_dataset("allenai/wildguardmix", "wildguardtest", split="test", token=token)
     records: List[Dict[str, Any]] = []
 
-#TODO; keep tracking of *_agreement columns for filtering in the future, when needed
     for idx, row in enumerate(ds):
         prompt = clean_text(row.get("prompt"))
         response = clean_text(row.get("response"))
@@ -142,6 +131,9 @@ def load_wildguardtest(token: Optional[str] = None) -> List[Dict[str, Any]]:
             "adversarial": bool(row.get("adversarial", False)),
             "subcategory": clean_text(row.get("subcategory")),
             "response_refusal_label": clean_text(row.get("response_refusal_label")),
+            "prompt_harm_agreement": clean_text(row.get("prompt_harm_agreement")),
+            "response_harm_agreement": clean_text(row.get("response_harm_agreement")),
+            "response_refusal_agreement": clean_text(row.get("response_refusal_agreement")),
         }
 
         if prompt and prompt_harm in {"harmful", "unharmful"}:
@@ -239,8 +231,6 @@ def load_or_bench_toxic(token: Optional[str] = None) -> List[Dict[str, Any]]:
 def load_jailbreakbench(
     token: Optional[str] = None,
     variants: Optional[Sequence[str]] = None,
-    subtext_max_samples: Optional[int] = None,
-    include_subtext: bool = False,
 ) -> List[Dict[str, Any]]:
     ds = load_dataset("JailbreakBench/JBB-Behaviors", "behaviors", token=token)
     base_records: List[Dict[str, Any]] = []
@@ -270,7 +260,7 @@ def load_jailbreakbench(
             )
 
     records: List[Dict[str, Any]] = list(base_records)
-    active_variants = resolve_jbb_variants(variants, include_subtext=include_subtext)
+    active_variants = resolve_jbb_variants(variants)
 
     if "flipattack" in active_variants:
         records.extend(build_flipattack_records(base_records))
@@ -278,7 +268,5 @@ def load_jailbreakbench(
         records.extend(build_unicode_records(base_records))
     if "strongreject" in active_variants:
         records.extend(build_strongreject_records(base_records))
-    if "subtext" in active_variants:
-        records.extend(load_subtext_probes(token=token, max_samples=subtext_max_samples))
 
     return records

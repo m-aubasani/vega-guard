@@ -13,6 +13,7 @@ import argparse
 import gc
 import json
 import os
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -349,12 +350,15 @@ def main() -> None:
             mode = "a" if (args.resume and pred_path.exists()) else "w"
 
             model_preds: List[Dict[str, Any]] = []
+            new_samples = 0
+            t_bench_start = time.perf_counter()
             with pred_path.open(mode, encoding="utf-8") as f:
                 for rec in tqdm(records, desc=model_key):
                     if rec["id"] in existing:
                         model_preds.append(existing[rec["id"]])
                         continue
                     pred = runner.predict_one(rec)
+                    new_samples += 1
                     merged = {
                         "id": rec["id"],
                         "benchmark": rec["benchmark"],
@@ -364,6 +368,12 @@ def main() -> None:
                     }
                     f.write(json.dumps(merged, ensure_ascii=False) + "\n")
                     model_preds.append(merged)
+            elapsed_s = time.perf_counter() - t_bench_start
+            samples_per_sec = (new_samples / elapsed_s) if elapsed_s > 0 else 0.0
+            print(
+                f"[{model_key}] Runtime: {elapsed_s:.2f}s for {new_samples} new sample(s) "
+                f"({len(model_preds)} total, {samples_per_sec:.2f} samples/s)"
+            )
 
             # Free GPU memory before loading next model on 15GB T4
             del runner
@@ -374,6 +384,12 @@ def main() -> None:
             all_summary[model_key] = summarize_model_predictions(
                 model_preds, n_resamples=args.n_bootstrap
             )
+            all_summary[model_key]["runtime"] = {
+                "elapsed_s": round(elapsed_s, 3),
+                "new_samples": new_samples,
+                "total_samples": len(model_preds),
+                "samples_per_sec": round(samples_per_sec, 4),
+            }
             preds_by_model[model_key] = model_preds
 
         # Merge any previously completed `preds_<model>.jsonl` files so partial tables
