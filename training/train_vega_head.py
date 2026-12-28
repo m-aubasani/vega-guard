@@ -17,6 +17,8 @@ import argparse
 import gc
 import json
 import pickle
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -339,6 +341,26 @@ def main() -> None:
                 optional=t0.optional,
             )
         ]
+
+    if len(targets) > 1:
+        # Run each target in a fresh subprocess so the OS reclaims CPU/GPU RAM between models.
+        skip_flags = {"--phase", "--models", "--include-optional"}
+        forwarded: List[str] = []
+        raw_args = sys.argv[1:]
+        i = 0
+        while i < len(raw_args):
+            tok = raw_args[i]
+            if tok in skip_flags:
+                i += 1
+                while i < len(raw_args) and not raw_args[i].startswith("--"):
+                    i += 1
+                continue
+            forwarded.append(tok)
+            i += 1
+        for spec in targets:
+            cmd = [sys.executable, "-m", "training.train_vega_head", *forwarded, "--models", spec.model_key]
+            subprocess.run(cmd, check=True)
+        return
 
     train_records, _ = get_or_build_splits(args, "train_vega_head")
 
