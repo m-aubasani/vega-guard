@@ -517,7 +517,7 @@ def add_common_train_args(parser: Any) -> None:
         "--train-dist",
         choices=["natural", "balanced"],
         default="balanced",
-        help="Training split class distribution: 'natural' (~7% unsafe, default) or 'balanced' (50/50).",
+        help="Training split class distribution: 'balanced' (50/50, default) or 'natural' (~7% unsafe).",
     )
     parser.add_argument(
         "--cal-max-samples",

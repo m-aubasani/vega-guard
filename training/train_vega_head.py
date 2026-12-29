@@ -139,26 +139,51 @@ def train_one_vega_target(
         f"| texts={len(texts)} | refine_steps={args.refine_steps} ==="
     )
 
-    attach_report = vegaml.attach(
-        backbone=spec.backbone_id,
-        texts=texts,
-        out_dir=str(ckpt_dir),
-        repo_or_path=args.anchor_repo,
-        refine_steps=args.refine_steps,
-        batch_size=args.batch_size,
-        max_len=args.max_len,
-        device=device,
-        token=args.hf_token,
-        seed=args.seed,
-    )
+    # Stream backbone weights directly to GPU VRAM instead of staging the full 4B-7B model in CPU RAM
+    # (vegaml._common.Perception calls load_causal_lm without device_map, causing exit 137 on Colab).
+    vc = None
+    orig_load_causal_lm = None
+    if device.startswith("cuda"):
+        try:
+            import importlib
 
-    load_kw: Dict[str, Any] = {"device": device}
-    if args.hf_token:
-        load_kw["token"] = args.hf_token
-    if args.quantization in {"4bit", "8bit"}:
-        load_kw["quantize"] = args.quantization
+            vc = importlib.import_module("vegaml._common")
+            orig_load_causal_lm = vc.load_causal_lm
 
-    engine = vegaml.load(str(ckpt_dir), **load_kw)
+            def _low_cpu_mem_load(path: str, **kw: Any) -> Any:
+                kw.setdefault("low_cpu_mem_usage", True)
+                kw.setdefault("device_map", {"": device})
+                return orig_load_causal_lm(path, **kw)
+
+            vc.load_causal_lm = _low_cpu_mem_load
+        except Exception:
+            vc = None
+            orig_load_causal_lm = None
+
+    try:
+        attach_report = vegaml.attach(
+            backbone=spec.backbone_id,
+            texts=texts,
+            out_dir=str(ckpt_dir),
+            repo_or_path=args.anchor_repo,
+            refine_steps=args.refine_steps,
+            batch_size=args.batch_size,
+            max_len=args.max_len,
+            device=device,
+            token=args.hf_token,
+            seed=args.seed,
+        )
+
+        load_kw: Dict[str, Any] = {"device": device}
+        if args.hf_token:
+            load_kw["token"] = args.hf_token
+        if args.quantization in {"4bit", "8bit"}:
+            load_kw["quantize"] = args.quantization
+
+        engine = vegaml.load(str(ckpt_dir), **load_kw)
+    finally:
+        if vc is not None and orig_load_causal_lm is not None:
+            vc.load_causal_lm = orig_load_causal_lm
 
     fit_report: Optional[Dict[str, Any]] = None
     ttt_heads_saved = False
