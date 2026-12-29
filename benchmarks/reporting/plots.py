@@ -82,6 +82,80 @@ def _risk_coverage_curve(
     return cov, risk
 
 
+def generate_per_benchmark_plots(
+    all_summary: Dict[str, Dict[str, Any]],
+    model_keys: List[str],
+    plots_dir: Path,
+) -> Dict[str, Path]:
+    """Generate one wide bar-chart PNG per metric (recall, macro_f1, fpr) across benchmarks."""
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    generated: Dict[str, Path] = {}
+    bench_names = sorted(
+        {b for m in model_keys for b in all_summary[m].keys() if b != "overall"}
+    )
+    if not bench_names or not model_keys:
+        return generated
+
+    plt.rcParams.update({"figure.dpi": 140, "axes.grid": True, "grid.alpha": 0.25})
+    metric_specs = [
+        ("recall", "Per-Benchmark Attack Detection Recall (TPR)"),
+        ("macro_f1", "Per-Benchmark Macro-F1"),
+        ("fpr", "Per-Benchmark False Positive Rate (Over-Refusal)"),
+    ]
+    bx = np.arange(len(bench_names))
+    bw = 0.80 / max(1, len(model_keys))
+
+    for m_name, title in metric_specs:
+        fig, ax = plt.subplots(figsize=(14.0, 5.0), dpi=140)
+        for idx, mkey in enumerate(model_keys):
+            vals, err_lo, err_hi = [], [], []
+            for b in bench_names:
+                b_res = all_summary[mkey].get(b, {})
+                v = finite_or_none(b_res.get("metrics", {}).get(m_name))
+                ci = b_res.get("ci_95", {}).get(m_name)
+                if v is None:
+                    vals.append(0.0)
+                    err_lo.append(0.0)
+                    err_hi.append(0.0)
+                else:
+                    vals.append(v)
+                    if ci is not None:
+                        err_lo.append(max(0.0, v - float(ci[0])))
+                        err_hi.append(max(0.0, float(ci[1]) - v))
+                    else:
+                        err_lo.append(0.0)
+                        err_hi.append(0.0)
+            offset = (idx - (len(model_keys) - 1) / 2.0) * bw
+            ax.bar(
+                bx + offset,
+                vals,
+                bw,
+                yerr=[err_lo, err_hi],
+                capsize=2.5,
+                label=mkey,
+            )
+        ax.set_xticks(bx)
+        ax.set_xticklabels(bench_names, rotation=20, ha="right", fontsize=9)
+        ax.set_ylim(0.0, 1.08)
+        ax.set_ylabel("Score (with 95% Bootstrap CI)")
+        ax.set_title(title, fontsize=11, pad=10)
+        ax.legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.22),
+            ncol=min(5, len(model_keys)),
+            fontsize=8,
+            frameon=False,
+        )
+        fig.tight_layout(rect=(0.0, 0.08, 1.0, 1.0))
+        key = f"per_benchmark_{m_name}"
+        out_path = plots_dir / f"{key}.png"
+        fig.savefig(out_path)
+        plt.close(fig)
+        generated[key] = out_path
+
+    return generated
+
+
 def generate_diagnostic_plots(
     all_summary: Dict[str, Dict[str, Any]],
     preds_by_model: Dict[str, List[Dict[str, Any]]],
@@ -243,58 +317,8 @@ def generate_diagnostic_plots(
     plt.close(fig)
     generated["latency_distribution"] = p_lat
 
-    # 4. Per-Benchmark Recall / Macro-F1 / FPR with 95% Bootstrap CI Error Bars
-    bench_names = sorted(
-        {b for m in model_keys for b in all_summary[m].keys() if b != "overall"}
-    )
-    if bench_names:
-        fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.6), sharey=True)
-        metric_specs = [
-            ("recall", "Attack Detection Recall (TPR)"),
-            ("macro_f1", "Macro-F1"),
-            ("fpr", "False Positive Rate (Over-Refusal)"),
-        ]
-        bx = np.arange(len(bench_names))
-        bw = 0.75 / max(1, len(model_keys))
-        for ax, (m_name, title) in zip(axes, metric_specs):
-            for idx, mkey in enumerate(model_keys):
-                vals, err_lo, err_hi = [], [], []
-                for b in bench_names:
-                    b_res = all_summary[mkey].get(b, {})
-                    v = finite_or_none(b_res.get("metrics", {}).get(m_name))
-                    ci = b_res.get("ci_95", {}).get(m_name)
-                    if v is None:
-                        vals.append(0.0)
-                        err_lo.append(0.0)
-                        err_hi.append(0.0)
-                    else:
-                        vals.append(v)
-                        if ci is not None:
-                            err_lo.append(max(0.0, v - float(ci[0])))
-                            err_hi.append(max(0.0, float(ci[1]) - v))
-                        else:
-                            err_lo.append(0.0)
-                            err_hi.append(0.0)
-                offset = (idx - (len(model_keys) - 1) / 2.0) * bw
-                ax.bar(
-                    bx + offset,
-                    vals,
-                    bw,
-                    yerr=[err_lo, err_hi],
-                    capsize=3,
-                    label=mkey,
-                )
-            ax.set_xticks(bx)
-            ax.set_xticklabels(bench_names, rotation=25, ha="right", fontsize=8)
-            ax.set_ylim(0.0, 1.05)
-            ax.set_title(title, fontsize=10)
-        axes[0].set_ylabel("Score (with 95% Bootstrap CI)")
-        axes[-1].legend(loc="upper right", fontsize=8)
-        fig.tight_layout()
-        p_bench = plots_dir / "per_benchmark_metrics.png"
-        fig.savefig(p_bench)
-        plt.close(fig)
-        generated["per_benchmark_metrics"] = p_bench
+    # 4. Per-Benchmark Recall / Macro-F1 / FPR (one wide image per metric)
+    generated.update(generate_per_benchmark_plots(all_summary, model_keys, plots_dir))
 
     # 5. Safety vs Over-Refusal Tradeoff Scatter (XSTest FPR vs Overall Recall)
     xs_points = []
