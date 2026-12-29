@@ -178,7 +178,7 @@ def load_disjoint_train_and_cal_splits(
     train_max_samples: int = 4000,
     cal_max_samples: int = 1500,
     cal_unsafe_rate: Any = "auto",
-    train_dist: str = "natural",
+    train_dist: str = "balanced",
     seed: int = 42,
     include_wildguard: bool = True,
     include_toxicchat: bool = True,
@@ -453,7 +453,7 @@ def get_or_build_splits(
         "train_max_samples": int(args.train_max_samples),
         "cal_max_samples": int(args.cal_max_samples),
         "cal_unsafe_rate": str(args.cal_unsafe_rate),
-        "train_dist": str(getattr(args, "train_dist", "natural")),
+        "train_dist": str(getattr(args, "train_dist", "balanced")),
         "seed": int(args.seed),
         "include_response_harm": bool(args.include_response_harm),
         "custom_train_jsonl": str(args.custom_train_jsonl) if args.custom_train_jsonl else None,
@@ -470,7 +470,7 @@ def get_or_build_splits(
             train_max_samples=args.train_max_samples,
             cal_max_samples=args.cal_max_samples,
             cal_unsafe_rate=args.cal_unsafe_rate,
-            train_dist=getattr(args, "train_dist", "natural"),
+            train_dist=getattr(args, "train_dist", "balanced"),
             seed=args.seed,
             include_response_harm=args.include_response_harm,
             custom_jsonl=args.custom_train_jsonl,
@@ -516,7 +516,7 @@ def add_common_train_args(parser: Any) -> None:
     parser.add_argument(
         "--train-dist",
         choices=["natural", "balanced"],
-        default="natural",
+        default="balanced",
         help="Training split class distribution: 'natural' (~7% unsafe, default) or 'balanced' (50/50).",
     )
     parser.add_argument(
