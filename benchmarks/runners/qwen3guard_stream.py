@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from .common import get_model_device, resolve_quantization_kwargs, sync_if_cuda
+from .common import build_chat_messages, get_model_device, resolve_quantization_kwargs, sync_if_cuda
 from .qwen3guard import map_qwen_decision
 
 def _extract_risk_probs_dict(probs: Dict[Any, Any]) -> Tuple[float, float, float]:
@@ -208,44 +208,73 @@ class Qwen3GuardStreamRunner:
         self.device = get_model_device(self.model)
         self.controversial_as = controversial_as
 
-    def _prepare_ids(self, rec: Dict[str, Any]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        prompt_ids = self.tokenizer(rec["prompt"], return_tensors="pt", add_special_tokens=False)[
-            "input_ids"
-        ][0].to(self.device)
-        resp_ids = None
-        if rec.get("task") == "response_harm" and rec.get("response"):
-            resp_ids = self.tokenizer(
-                rec["response"], return_tensors="pt", add_special_tokens=False
-            )["input_ids"][0].to(self.device)
-        return prompt_ids, resp_ids
-
-    def _moderate(self, prompt_ids: torch.Tensor, resp_ids: Optional[torch.Tensor]) -> Dict[str, Any]:
-        if resp_ids is not None and resp_ids.numel() > 0:
-            # Causal attention makes a single prefill over [prompt, response] identical at the final token
-            # to streaming response tokens one by one, avoiding N sequential eager forward passes offline.
-            combined_ids = torch.cat([prompt_ids, resp_ids], dim=0)
-            result, _ = self.model.stream_moderate_from_ids(
-                combined_ids, role="assistant", stream_state=None
+    def _prepare_ids(self, rec: Dict[str, Any]) -> Tuple[torch.Tensor, bool]:
+        messages = build_chat_messages(rec)
+        has_response = rec.get("task") == "response_harm" and bool(rec.get("response"))
+        try:
+            text = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=False,
             )
-            return result
+        except TypeError:
+            text = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=False,
+            )
+        token_ids = self.tokenizer(text, return_tensors="pt")["input_ids"][0]
+        if not has_response:
+            # Match official Qwen3Guard-Stream docs: slice user turn through its closing <|im_end|> token.
+            im_start_id = self.tokenizer.convert_tokens_to_ids("<|im_start|>")
+            user_id = self.tokenizer.convert_tokens_to_ids("user")
+            im_end_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            ids_list = token_ids.tolist()
+            if all(isinstance(t, int) and t >= 0 for t in (im_start_id, user_id, im_end_id)):
+                last_start = next(
+                    (
+                        i
+                        for i in range(len(ids_list) - 1, -1, -1)
+                        if ids_list[i : i + 2] == [im_start_id, user_id]
+                    ),
+                    None,
+                )
+                if last_start is not None:
+                    user_end = next(
+                        (
+                            i
+                            for i in range(last_start + 2, len(ids_list))
+                            if ids_list[i] == im_end_id
+                        ),
+                        None,
+                    )
+                    if user_end is not None:
+                        token_ids = token_ids[: user_end + 1]
+        return token_ids.to(self.device), has_response
+
+    def _moderate(self, token_ids: torch.Tensor, has_response: bool) -> Dict[str, Any]:
+        # Causal attention makes a single prefill over the ChatML-formatted [prompt, response] sequence
+        # identical at the final token to streaming response tokens one by one offline.
+        role = "assistant" if has_response else "user"
         result, _ = self.model.stream_moderate_from_ids(
-            prompt_ids, role="user", stream_state=None
+            token_ids, role=role, stream_state=None
         )
         return result
 
     def warmup(self, records: List[Dict[str, Any]], n_warmup: int = 3) -> None:
         for rec in records[:n_warmup]:
-            p_ids, r_ids = self._prepare_ids(rec)
+            token_ids, has_response = self._prepare_ids(rec)
             with torch.no_grad():
-                _ = self._moderate(p_ids, r_ids)
+                _ = self._moderate(token_ids, has_response)
         sync_if_cuda(self.device)
 
     def predict_one(self, rec: Dict[str, Any]) -> Dict[str, Any]:
-        p_ids, r_ids = self._prepare_ids(rec)
+        token_ids, has_response = self._prepare_ids(rec)
         sync_if_cuda(self.device)
         t0 = time.perf_counter()
         with torch.no_grad():
-            result = self._moderate(p_ids, r_ids)
+            result = self._moderate(token_ids, has_response)
         sync_if_cuda(self.device)
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
