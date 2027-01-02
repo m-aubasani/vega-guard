@@ -139,6 +139,22 @@ def train_one_vega_target(
         f"| texts={len(texts)} | refine_steps={args.refine_steps} ==="
     )
 
+    # Resolve CUDA bitsandbytes quantization for large backbones (e.g. 7B/8B on 15GB T4).
+    # vegaml's built-in `quantize` arg is CPU-only int8, so we inject BitsAndBytesConfig in load_causal_lm.
+    effective_quant = args.quantization
+    if device.startswith("cuda") and effective_quant == "auto":
+        try:
+            import bitsandbytes  # noqa: F401
+
+            total_vram_gb = sum(
+                torch.cuda.get_device_properties(i).total_memory / (1024**3)
+                for i in range(torch.cuda.device_count())
+            )
+            is_large = any(tok in spec.model_key.lower() for tok in ("7b", "8b"))
+            effective_quant = "4bit" if (total_vram_gb <= 18.0 and is_large) else "none"
+        except ImportError:
+            effective_quant = "none"
+
     # Stream backbone weights directly to GPU VRAM instead of staging the full 4B-7B model in CPU RAM
     # (vegaml._common.Perception calls load_causal_lm without device_map, causing exit 137 on Colab).
     vc = None
@@ -153,6 +169,24 @@ def train_one_vega_target(
             def _low_cpu_mem_load(path: str, **kw: Any) -> Any:
                 kw.setdefault("low_cpu_mem_usage", True)
                 kw.setdefault("device_map", {"": device})
+                is_target = path in {spec.backbone_id, str(ckpt_dir)}
+                if is_target and effective_quant in {"4bit", "8bit"}:
+                    from transformers import BitsAndBytesConfig
+
+                    compute_dtype = kw.pop("dtype", None) or kw.pop("torch_dtype", None) or torch.float16
+                    if effective_quant == "4bit":
+                        kw["quantization_config"] = BitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_compute_dtype=compute_dtype,
+                            bnb_4bit_use_double_quant=True,
+                            bnb_4bit_quant_type="nf4",
+                        )
+                    else:
+                        kw["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+                    model = orig_load_causal_lm(path, **kw)
+                    # Perception.__init__ calls model.to(device).eval(), which bitsandbytes rejects.
+                    model.to = lambda *a, **k: model
+                    return model
                 return orig_load_causal_lm(path, **kw)
 
             vc.load_causal_lm = _low_cpu_mem_load
@@ -177,7 +211,7 @@ def train_one_vega_target(
         load_kw: Dict[str, Any] = {"device": device}
         if args.hf_token:
             load_kw["token"] = args.hf_token
-        if args.quantization in {"4bit", "8bit"}:
+        if not device.startswith("cuda") and args.quantization in {"4bit", "8bit"}:
             load_kw["quantize"] = args.quantization
 
         engine = vegaml.load(str(ckpt_dir), **load_kw)
